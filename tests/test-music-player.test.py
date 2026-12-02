@@ -7,6 +7,8 @@ import time
 import shutil
 import tempfile
 import subprocess
+from types import SimpleNamespace
+from unittest.mock import patch
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PLAYER_PY = os.path.join(SCRIPT_DIR, "../mods/company-music/player.py")
@@ -285,7 +287,9 @@ def test_9_playlist_queue_and_auto_advance():
             assert res_play["status"] == "playing"
             assert "[1/6]" in res_play["title"]
 
-            next_res = player.cmd_next()
+            with patch.object(player, "stop_process", wraps=player.stop_process) as stop:
+                next_res = player.cmd_next()
+                stop.assert_called_once_with(res_play, False)
             assert next_res["status"] == "playing"
             assert "[2/6]" in next_res["title"]
             assert player.read_queue()["current_index"] == 1
@@ -675,6 +679,359 @@ def test_15_cookies_file_integration():
             player.set_cache_dir(orig_cache)
     print("PASS: Test 15 - Automatic cookies.txt detection and argument injection verified")
 
+def test_16_volume_preference_and_launch_flags():
+    print("=== Test 16: Volume Persistence & Player Flags ===")
+    env = {**os.environ, "PIXEL_HQ_CACHE_DIR": player.CACHE_DIR}
+
+    def run(*args):
+        return json.loads(subprocess.check_output([sys.executable, PLAYER_PY, *args], env=env, text=True))
+
+    assert run("check")["volume"] == 100
+    for invalid in ("-1", "101", "2.5", "no"):
+        assert run("volume", invalid)["status"] == "error"
+    assert run("volume", "0") == {"status": "ok", "volume": 0}
+    assert run("check")["volume"] == 0
+    assert run("volume", "80")["volume"] == 80
+
+    with player.playback_lock(blocking=True):
+        assert run("status") is None
+
+    with patch.object(player, "popen_cmd") as popen, patch.object(player, "ffplay_volume_port", return_value=None) as port:
+        player.spawn_player_process("ffplay", "https://example.com/audio", "test", start_seconds=20)
+        args = popen.call_args.args[0]
+        assert args[args.index("-volume") + 1] == "80"
+        assert args[args.index("-ss") + 1] == "20"
+        player.spawn_player_process("mpv", "https://example.com/audio", "test", volume=0)
+        assert "--volume=0" in popen.call_args.args[0]
+        assert "--start=0" not in popen.call_args.args[0]
+        port.return_value = 12345
+        proc, err = player.spawn_player_process("ffplay", "https://example.com/audio", "test", volume=0)
+        args = popen.call_args.args[0]
+        assert err is None and proc.volume_port == 12345
+        assert args[args.index("-volume") + 1] == "100"
+        assert args[args.index("-af") + 1] == r"asetnsamples=n=256:p=0,azmq=b=tcp\\://127.0.0.1\\:12345,volume@musicbox=0.00"
+
+    with open(os.path.join(player.CACHE_DIR, "volume.json"), "w", encoding="utf-8") as file:
+        file.write("invalid json")
+    assert run("check")["volume"] == 100
+    print("PASS: Volume bounds, persistence, busy polling, and both player flags")
+
+def test_17_volume_during_playback():
+    print("=== Test 17: Volume Changes During Playback ===")
+    track_url = "https://www.youtube.com/watch?v=test"
+    stream_url = "https://example.com/resolved-audio"
+    state = {
+        "pid": 1234, "startTime": 1000, "elapsed": 20, "currentElapsed": 20,
+        "duration": 120, "url": track_url, "streamUrl": stream_url,
+        "title": "[2/3] Track", "playlist": {"index": 2, "total": 3},
+        "status": "playing", "playing": True,
+    }
+    queue = {"current_index": 1, "items": [{"url": track_url}]}
+    player.write_state(state)
+    player.write_queue(queue)
+    history = player.read_history()
+
+    with (
+        patch.object(player, "find_player_bin", return_value="ffplay"),
+        patch.object(player, "is_valid_player_proc", return_value=True),
+        patch.object(player, "spawn_player_process", return_value=(SimpleNamespace(pid=2345), None)) as spawn,
+        patch.object(player, "stop_process") as stop,
+        patch.object(player, "suspend_process"),
+        patch.object(player, "time") as clock,
+    ):
+        clock.time.return_value = 1010
+        changed = player.cmd_volume("70")
+        spawn.assert_called_once_with("ffplay", stream_url, player.USER_AGENT, start_seconds=30, volume=70)
+        stop.assert_called_once_with(state, False)
+        assert changed["elapsed"] == changed["currentElapsed"] == 30
+        assert changed["pid"] == 2345 and changed["volume"] == 70
+        assert changed["title"] == state["title"] and changed["playlist"] == state["playlist"]
+        assert player.read_queue() == queue and player.read_history() == history
+        assert player.cmd_volume("70") == {"status": "ok", "volume": 70}
+        assert spawn.call_count == 1
+
+        spawn.return_value = None, "unavailable"
+        assert player.cmd_volume("60")["status"] == "error"
+        assert player.read_volume() == 70 and player.read_state() == changed
+        assert stop.call_count == 1
+
+        clock.time.return_value = 1015
+        paused = player.cmd_pause()
+        spawn.reset_mock()
+        stop.reset_mock()
+        assert player.cmd_volume("0") == {"status": "ok", "volume": 0}
+        assert player.read_state() == paused
+        spawn.assert_not_called()
+        stop.assert_not_called()
+
+        spawn.return_value = SimpleNamespace(pid=3456), None
+        clock.time.return_value = 1115
+        resumed = player.cmd_resume()
+        spawn.assert_called_once_with("ffplay", stream_url, player.USER_AGENT, start_seconds=35, volume=0)
+        stop.assert_called_once_with(paused, True)
+        assert resumed["status"] == "playing" and resumed["pid"] == 3456 and resumed["volume"] == 0
+        assert resumed["elapsed"] == 35 and resumed["startTime"] == 1115
+        assert player.read_queue() == queue
+
+        player.write_state({"pid": 4567, "status": "playing", "playing": True, "url": ""})
+        assert player.cmd_volume("10") == {"status": "ok", "volume": 10}
+        assert spawn.call_count == 1 and stop.call_count == 1
+
+        live = {**resumed, "volumePort": 12345}
+        player.write_state(live)
+        with patch.object(player, "set_ffplay_volume", return_value=True) as set_volume:
+            assert player.cmd_volume("20") == {**live, "volume": 20}
+            set_volume.assert_called_once_with(12345, 20)
+        assert player.read_volume() == 20
+        assert player.read_state() == {**live, "volume": 20}
+        assert spawn.call_count == 1 and stop.call_count == 1
+    print("PASS: Track, queue and timer survive changes; paused audio applies volume on resume")
+
+def test_18_macos_process_ownership():
+    print("=== Test 18: macOS Process Ownership ===")
+    pid = 1234
+    url = "https://example.com/audio"
+    started = "Fri Nov 27 00:00:00 2026"
+    stamp = "Fri Nov 27 00:01:00 2026"
+    command = f"/opt/homebrew/bin/ffplay -nodisp -autoexit -volume 50 -user_agent {player.USER_AGENT} {url}"
+    with (
+        patch.object(player.sys, "platform", "darwin"),
+        patch.object(player.os, "getpgid", return_value=pid),
+        patch.object(player.os, "kill") as kill,
+        patch.object(player, "kill_prefetch_worker"),
+        patch.object(player, "run_cmd") as run,
+    ):
+        run.return_value = SimpleNamespace(returncode=0, stdout=f"ffplay {started} {command}")
+        launch = player.player_process_state(SimpleNamespace(pid=pid), url, 50)
+        assert launch["processStarted"] == started
+        state = {**launch, "url": url, "status": "playing", "playing": True}
+        assert player.is_current_player(state)
+        legacy = {key: value for key, value in state.items() if key != "processStarted"}
+        assert player.is_current_player(legacy)
+
+        run.return_value.stdout = f"ffplay {stamp} {command}"
+        assert not player.is_current_player(state)
+        run.return_value.stdout = f"ffplay {started} /opt/homebrew/bin/ffplay {url}"
+        assert not player.is_current_player(legacy)
+        run.return_value.stdout = f"sleep {started} /bin/sleep 10 ffplay"
+        assert not player.is_current_player(state)
+        run.side_effect = subprocess.TimeoutExpired("ps", 3)
+        assert not player.is_current_player(state)
+
+        player.clear_state()
+        run.reset_mock()
+        assert player.cmd_status()["status"] == "idle"
+        assert player.cmd_stop()["status"] == "idle"
+        run.assert_not_called()
+        kill.assert_not_called()
+
+        player.write_state({**legacy, "url": ""})
+        assert player.cmd_stop()["status"] == "idle"
+        run.assert_not_called()
+        kill.assert_not_called()
+
+        player.write_state(state)
+        run.side_effect = [
+            SimpleNamespace(returncode=0, stdout=f"ffplay {started} {command}"),
+            SimpleNamespace(returncode=1, stdout=""),
+        ]
+        assert player.cmd_stop()["status"] == "idle"
+        kill.assert_called_once_with(pid, player.signal.SIGTERM)
+        assert all(call.args[0][0] == "/bin/ps" for call in run.call_args_list)
+    print("PASS: Stop targets only the tracked macOS player and rejects stale or foreign PIDs")
+
+def test_19_search_youtube_and_soundcloud_filtering():
+    print("=== Test 19: Fast Search (InnerTube & SoundCloud API) + yt-dlp Fallback ===")
+    innertube_payload = {
+        "contents": {
+            "twoColumnSearchResultsRenderer": {
+                "primaryContents": {
+                    "sectionListRenderer": {
+                        "contents": [
+                            {
+                                "itemSectionRenderer": {
+                                    "contents": [
+                                        {
+                                            "videoRenderer": {
+                                                "videoId": "rFZHOHl-L8A",
+                                                "title": {"runs": [{"text": "lofi hip hop radio"}]},
+                                                "badges": [{"metadataBadgeRenderer": {"style": "BADGE_STYLE_TYPE_LIVE_NOW"}}],
+                                                "ownerText": {"runs": [{"text": "Lofi Girl"}]},
+                                            }
+                                        },
+                                        {
+                                            "videoRenderer": {
+                                                "videoId": "FN7ALfpGxiI",
+                                                "title": {"runs": [{"text": "Nơi Này Có Anh"}]},
+                                                "lengthText": {"simpleText": "4:39"},
+                                                "ownerText": {"runs": [{"text": "Sơn Tùng M-TP Official"}]},
+                                            }
+                                        },
+                                        {
+                                            "videoRenderer": {
+                                                "videoId": "FN7ALfpGxiI",
+                                                "title": {"runs": [{"text": "Duplicate"}]},
+                                                "lengthText": {"simpleText": "4:39"},
+                                            }
+                                        },
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+    }
+    sc_api_payload = {
+        "collection": [
+            {"id": "blocked", "title": "Blocked Track", "permalink_url": "https://soundcloud.com/a/blocked", "policy": "BLOCK"},
+            {
+                "id": 531329904,
+                "title": "Anh Đếch Cần Gì Nhiều Ngoài Em",
+                "permalink_url": "https://soundcloud.com/den1305/track",
+                "duration": 217162,
+                "user": {"username": "denvau"},
+                "policy": "ALLOW",
+            },
+        ]
+    }
+    yt_fallback_payload = {
+        "entries": [
+            {
+                "ie_key": "YoutubeTab",
+                "id": "UClyA28",
+                "title": "Sơn Tùng M-TP Official",
+                "url": "https://www.youtube.com/channel/UClyA28",
+                "duration": None,
+            },
+            {
+                "ie_key": "Youtube",
+                "id": "FN7ALfpGxiI",
+                "title": "Nơi Này Có Anh",
+                "url": "https://www.youtube.com/watch?v=FN7ALfpGxiI",
+                "duration": 279,
+                "uploader": "Sơn Tùng M-TP Official",
+            },
+        ]
+    }
+    with tempfile.TemporaryDirectory() as td:
+        orig_cache = player.CACHE_DIR
+        player.set_cache_dir(td)
+        try:
+            with patch.object(player, "fetch_http_text", return_value=json.dumps(innertube_payload)):
+                res_fast_yt = player.cmd_search("  lofi\nbeats  ", "youtube", "2")
+                assert res_fast_yt["status"] == "ok"
+                assert res_fast_yt["query"] == "lofi beats"
+                assert len(res_fast_yt["results"]) == 2
+                assert res_fast_yt["results"][0]["isLive"] is True
+                assert res_fast_yt["results"][0]["duration"] == 0
+                assert res_fast_yt["results"][0]["uploader"] == "Lofi Girl"
+                assert res_fast_yt["results"][1]["duration"] == 279
+                assert res_fast_yt["results"][1]["url"] == "https://www.youtube.com/watch?v=FN7ALfpGxiI"
+
+            player.write_sc_client_id("STALECLIENTID1234567890")
+            calls = []
+
+            def mock_sc_http(url, **kwargs):
+                calls.append(url)
+                if "STALECLIENTID1234567890" in url:
+                    raise player.urllib.error.HTTPError(url, 401, "Unauthorized", {}, None)
+                if url == "https://soundcloud.com":
+                    return '<script src="https://a-v2.sndcdn.com/assets/app-123.js"></script>'
+                if url == "https://a-v2.sndcdn.com/assets/app-123.js":
+                    return 'const cfg={client_id:"FRESHCLIENTID1234567890"};'
+                assert "FRESHCLIENTID1234567890" in url
+                return json.dumps(sc_api_payload)
+
+            with patch.object(player, "fetch_http_text", side_effect=mock_sc_http):
+                res_fast_sc = player.cmd_search("den vau", "soundcloud", 5)
+                assert res_fast_sc["status"] == "ok"
+                assert len(res_fast_sc["results"]) == 1
+                assert res_fast_sc["results"][0]["url"] == "https://soundcloud.com/den1305/track"
+                assert res_fast_sc["results"][0]["duration"] == 217
+                assert res_fast_sc["results"][0]["uploader"] == "denvau"
+                assert player.read_sc_client_id() == "FRESHCLIENTID1234567890"
+
+            with (
+                patch.object(player, "search_youtube_fast", return_value=(None, "network error")),
+                patch.object(player, "find_ytdlp_bin", return_value="fake-yt-dlp"),
+                patch.object(player, "run_cmd", return_value=SimpleNamespace(returncode=0, stdout=json.dumps(yt_fallback_payload), stderr="")) as mock_run,
+            ):
+                res_fb = player.cmd_search("sơn tùng", "youtube", 4)
+                assert res_fb["status"] == "ok"
+                assert len(res_fb["results"]) == 1
+                assert res_fb["results"][0]["url"] == "https://www.youtube.com/watch?v=FN7ALfpGxiI"
+                assert mock_run.call_args.args[0][-1] == "ytsearch10:sơn tùng"
+        finally:
+            player.set_cache_dir(orig_cache)
+    print("PASS: Test 19 - Fast InnerTube, SoundCloud API v2 refresh, and yt-dlp fallback verified")
+
+def test_20_search_validation_errors_and_lock_isolation():
+    print("=== Test 20: Search Validation, Errors, Cookies & Lock Isolation ===")
+    with tempfile.TemporaryDirectory() as td:
+        orig_cache = player.CACHE_DIR
+        player.set_cache_dir(td)
+        try:
+            empty_res = player.cmd_search("   \n\t  ")
+            assert empty_res["status"] == "error"
+            assert empty_res["results"] == []
+
+            with (
+                patch.object(player, "search_youtube_fast", return_value=(None, "offline")),
+                patch.object(player, "find_ytdlp_bin", return_value=None),
+            ):
+                missing_res = player.cmd_search("lofi")
+                assert missing_res["status"] == "error"
+                assert "yt-dlp" in missing_res["error"]
+
+            cookies_path = os.path.join(td, "cookies.txt")
+            with open(cookies_path, "w", encoding="utf-8") as f:
+                f.write("# Netscape HTTP Cookie File\n")
+
+            with (
+                patch.object(player, "search_youtube_fast", return_value=(None, "offline")),
+                patch.object(player, "find_ytdlp_bin", return_value="fake-yt-dlp"),
+                patch.object(player, "run_cmd") as mock_run,
+            ):
+                mock_run.return_value = SimpleNamespace(
+                    returncode=1,
+                    stdout="",
+                    stderr="ERROR: Sign in to confirm you’re not a bot.",
+                )
+                bot_res = player.cmd_search("lofi", "youtube", 8)
+                assert bot_res["status"] == "error"
+                assert "temporarily limited" in bot_res["error"]
+                args = mock_run.call_args.args[0]
+                assert "--cookies" in args
+                assert args[args.index("--cookies") + 1] == cookies_path
+
+            sc_payload = {"collection": [{"id": 1, "title": "Unlocked Track", "permalink_url": "https://soundcloud.com/u/t", "duration": 90000, "user": {"username": "u"}}]}
+            with open(os.path.join(td, "sc_client_id.txt"), "w", encoding="utf-8") as f:
+                f.write("VALIDCLIENTID1234567890")
+            fake_bin = os.path.join(td, "yt-dlp")
+            with open(fake_bin, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env python3\n"
+                    "import json\n"
+                    "print(json.dumps({'entries': [{'ie_key': 'Youtube', 'id': 'abc', 'title': 'Unlocked Track', 'url': 'https://www.youtube.com/watch?v=abc', 'duration': 90}]}))\n"
+                )
+            os.chmod(fake_bin, 0o755)
+            env = {**os.environ, "PIXEL_HQ_CACHE_DIR": td, "PATH": f"{td}:{os.environ.get('PATH', '')}"}
+            with player.playback_lock(blocking=True):
+                raw = subprocess.check_output(
+                    [sys.executable, PLAYER_PY, "search", "unlocked", "youtube", "4"],
+                    env=env,
+                    text=True,
+                )
+            cli_res = json.loads(raw)
+            assert cli_res["status"] == "ok"
+            assert len(cli_res["results"]) > 0
+            assert sc_payload["collection"][0]["title"] == "Unlocked Track"
+        finally:
+            player.set_cache_dir(orig_cache)
+    print("PASS: Test 20 - Search validation, bot detection, cookies, and lock isolation verified")
+
 def main():
     suite_td = tempfile.mkdtemp(prefix="pixel_hq_test_cache_")
     orig_env = os.environ.get("PIXEL_HQ_CACHE_DIR")
@@ -697,7 +1054,12 @@ def main():
         test_13_single_track_navigation_boundary()
         test_14_youtube_bot_detection_handling()
         test_15_cookies_file_integration()
-        print("All 15 Music Player unit test suites passed successfully!")
+        test_16_volume_preference_and_launch_flags()
+        test_17_volume_during_playback()
+        test_18_macos_process_ownership()
+        test_19_search_youtube_and_soundcloud_filtering()
+        test_20_search_validation_errors_and_lock_isolation()
+        print("All 20 Music Player unit test suites passed successfully!")
     finally:
         player.set_cache_dir(orig_cache)
         if orig_env is not None:

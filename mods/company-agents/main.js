@@ -2,13 +2,13 @@
 // A viewed done agent stays in Done until left.
 
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, TextView } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, settings, openOverlay, closeOverlay, props, window, layout, appHome, exec, readTextFile, writeTextFile, nextCommand, hc, knownAgents, checking } from "herdr";
 import { figureFor, load } from "./figures.js";
 import { agentOf, speciesOf, duckWidth, duckMood, mood, DUCK_CENTER, IDLE_SNOOZE, IDLE_URGE } from "./duck.js";
 import { scene, sceneLayout, yHorizon } from "./scene.js";
 import { Editor } from "./editor.js";
-import { checkPixelHqUpdate, executePixelHqUpdate } from "./updater.js";
+import { checkPixelHqUpdate, executePixelHqUpdate, getPixelHqChangelog, readInstalledRelease, restorePixelHqUpdate } from "./updater.js";
 import { snapshot, clashes, hire, agentTaskArgv } from "./crew.js";
 
 // Jira address and project keys, read by company-prs/sessions.py from ~/.config/pixel-hq/tickets.json.
@@ -325,6 +325,19 @@ const agyTranscriptVitals = async (cwd, machine) => {
 
 export default class Agents extends View {
   init(_props, cx) {
+    if (props()?.changelog) {
+      cx.spawn(async (cx) => {
+        this.installedRelease = await readInstalledRelease();
+        cx.notify();
+      });
+      // Opened by the status bar's update pill. Writing main.js reloads this module and
+      // re-runs init, so pick up an interrupted install instead of starting over.
+      if (props()?.update) cx.spawn(async (cx) => {
+        if (shared("pixel-hq.updating")) await restorePixelHqUpdate(cx);
+        else if (shared("pixel-hq.new-version")) await executePixelHqUpdate(cx);
+      });
+      return;
+    }
     if (props()?.needsYou || props()?.workload || props()?.today) return;
     if (props()?.sortMenu) return;
     if (props()?.figures) { this.editor = new Editor(cx); return; }
@@ -380,7 +393,7 @@ export default class Agents extends View {
     this.scanCodex(cx);
     cx.timer.every(8000, (cx) => this.scanCodex(cx));
     // `company-agents.hire` (a key binding, or herdr-app do) opens the hire form.
-    cx.spawn(async (cx) => { for (;;) { const c = await nextCommand(); if (c === "hire") this.openHire(cx); if (c === "update") this.runUpdate(); if (c === "needsYou") this.openNeedsYou(); } });
+    cx.spawn(async (cx) => { for (;;) { const c = await nextCommand(); if (c === "hire") this.openHire(cx); if (c === "update") this.runUpdate(cx); if (c === "changelog") this.openChangelog(); if (c === "needsYou") this.openNeedsYou(); } });
     // OpenCode 1.x does not report a status by itself, so without help it never gets a desk. Once, if OpenCode is installed, drop its
     // status plugin (this mod's opencode-status.js) into OpenCode's plugins folder. Only ever replaces Pixel HQ's own older copy;
     // deleting the file removes it for good.
@@ -405,7 +418,10 @@ export default class Agents extends View {
     this.setupHermes(cx);
     this.announceHermes(cx);
     cx.timer.every(5000, (cx) => this.announceHermes(cx));
-    checkPixelHqUpdate(true).then(() => cx.notify()).catch(() => {});
+    if (!checking()) cx.spawn(async (cx) => {
+      await restorePixelHqUpdate(cx);
+      await checkPixelHqUpdate(true);
+    });
     cx.timer.every(6 * 3600 * 1000, (cx) => checkPixelHqUpdate(true).then(() => cx.notify()).catch(() => {}));
     // Now and then (every 14 to 32 s) one idle pet steps out beside its desk for about 3.6 s, then comes back.
     this.out = null;
@@ -804,7 +820,7 @@ export default class Agents extends View {
     if (a.status === "blocked") return div().flex_none().px(6).h(18).border(1).border_color(t.blocked + "88").bg(t.blocked + "26").text_size(9.5).font_bold().font_family("JetBrains Mono").text_color(t.blocked).flex().items_center().child("NEEDS YOU");
     // Idle: a ring; done: a dot.
     if (a.status === "idle") return div().size(6).mx(3).flex_none().border(1).border_color(t.idle ?? t.dim);
-    return div().size(6).mx(3).flex_none().bg(a.status === "done" ? color : "transparent");
+    return div().size(6).mx(3).flex_none().bg(a.status === "done" ? color : "#00000000");
   }
 
   async scan(cx) {
@@ -1209,8 +1225,36 @@ export default class Agents extends View {
     cx.notify();
   }
 
-  runUpdate() {
-    executePixelHqUpdate();
+  runUpdate(cx) {
+    cx.spawn((cx) => executePixelHqUpdate(cx));
+  }
+
+  openChangelog() {
+    openOverlay({ mod: "company-agents", kind: "dialog", frame: "none", width: 0.62, height: 0.84, props: { changelog: true } });
+  }
+
+  changelog(t) {
+    const log = getPixelHqChangelog(this.installedRelease, shared("pixel-hq.new-version"), shared("pixel-hq.updated"));
+    const entries = log?.entries ?? [];
+    return div().id("changelog").relative().size_full()
+      .children(box(t.raised, t.chrome, t.surface))
+      .child(v_flex().relative().size_full()
+        .child(h_flex().flex_none().items_center().justify_between().gap(16).px(24).py(18)
+          .border_b(1).border_color(t.raised).font_family("JetBrains Mono")
+          .child(v_flex().gap(6)
+            .child(div().font_bold().text_size(15).text_color(t.foreground).child("PIXEL HQ CHANGELOG"))
+            .child(div().font_bold().text_size(12).text_color(t.accent).child(log?.label ?? "Loading release notes…")))
+          .child(div().id("changelog-close").cursor_pointer().px(10).py(6).text_size(11).text_color(t.muted)
+            .hover(s => s.bg(t.hover)).on_click(() => closeOverlay(props()?.overlay)).child("CLOSE")))
+        .child(v_flex().id("changelog-entries").flex_1().min_h(0).overflow_y_scrollbar().items_center().p(24)
+          .child(v_flex().w_full().max_w(880).gap(16)
+            .when(Boolean(log && !entries.length), el =>
+              el.child(div().text_size(12).text_color(t.muted).child("No release notes published for this update.")))
+            .children(entries.map(({ version, notes }) =>
+              v_flex().flex_none().gap(10).p(16).border_1().border_color(t.raised)
+                .when(entries.length > 1, el => el.child(div().font_bold().text_size(12).text_color(t.accent).child(`v${version}`)))
+                .child(TextView.markdown(`release-notes-${version}`, notes || "No release notes published.").raw_html(false).scrollable(false))
+            )))));
   }
 
   // The paper pile on a desk: the first click arms it, the second (within 6 s) sends the agent /compact (which already summarizes).
@@ -1226,11 +1270,12 @@ export default class Agents extends View {
     cx.notify();
   }
 
-  nudge(a, cx) {
+  nudge(a, cx, otherSpace = false) {
     const now = Date.now();
     this.hint = { addr: a.address, text: "nudged! ⚡", until: now + 3500 };
     this.nudged.set(a.address, now + 3000);
-    run("pane.focus", { pane: a.pane });
+    if (otherSpace) run("agent.focus", { terminal: a.address });
+    else run("pane.focus", { pane: a.pane });
     cx.notify();
   }
 
@@ -1340,32 +1385,32 @@ export default class Agents extends View {
     const src = `${appHome()}/mods/company-agents/claude-statusline.sh`;
     const sh = 'SRC="$1"; D="$HOME/.claude"; [ -d "$D" ] || exit 3; T="$D/pixel-hq-statusline.sh"; '
       + 'cp "$SRC" "$T" && chmod +x "$T" || exit 1; '
-      + 'python3 -c \'import json, os, sys, time; p = os.path.expanduser("~/.claude/settings.json"); '
-      + 'cmd = "sh " + os.path.expanduser("~/.claude/pixel-hq-statusline.sh"); '
-      + 'd = None; '
-      + 'if os.path.exists(p): '
-      + '  for _ in range(5): '
-      + '    try: '
-      + '      with open(p, "r", encoding="utf-8") as f: d = json.load(f); '
-      + '      break; '
-      + '    except Exception: time.sleep(0.2); '
-      + '  if d is None: sys.exit(1); '
-      + 'else: d = {}; '
-      + 'cur = d.get("statusLine"); '
-      + 'cur_cmd = cur.get("command") if isinstance(cur, dict) else str(cur or ""); '
-      + 'if cur_cmd == cmd: sys.exit(0); '
-      + 'if not cur or "pixel-hq" in cur_cmd or "claude-statusline" in cur_cmd: '
-      + '  d["statusLine"] = {"type": "command", "command": cmd}; '
-      + '  tmp = f"{p}.tmp.{os.getpid()}"; '
-      + '  try: '
-      + '    with open(tmp, "w", encoding="utf-8") as f: '
-      + '      json.dump(d, f, indent=2); f.flush(); os.fsync(f.fileno()); '
-      + '    os.replace(tmp, p); '
-      + '  except Exception: '
-      + '    if os.path.exists(tmp): '
-      + '      try: os.remove(tmp) '
-      + '      except Exception: pass; '
-      + '    sys.exit(1); '
+      + 'python3 -c \'import json, os, sys, time\np = os.path.expanduser("~/.claude/settings.json")\n'
+      + 'cmd = "sh " + os.path.expanduser("~/.claude/pixel-hq-statusline.sh")\n'
+      + 'd = None\n'
+      + 'if os.path.exists(p):\n'
+      + '  for _ in range(5):\n'
+      + '    try:\n'
+      + '      with open(p, "r", encoding="utf-8") as f: d = json.load(f)\n'
+      + '      break\n'
+      + '    except Exception: time.sleep(0.2)\n'
+      + '  if d is None: sys.exit(1)\n'
+      + 'else: d = {}\n'
+      + 'cur = d.get("statusLine")\n'
+      + 'cur_cmd = cur.get("command") if isinstance(cur, dict) else str(cur or "")\n'
+      + 'if cur_cmd == cmd: sys.exit(0)\n'
+      + 'if not cur or "pixel-hq" in cur_cmd or "claude-statusline" in cur_cmd:\n'
+      + '  d["statusLine"] = {"type": "command", "command": cmd}\n'
+      + '  tmp = f"{p}.tmp.{os.getpid()}"\n'
+      + '  try:\n'
+      + '    with open(tmp, "w", encoding="utf-8") as f:\n'
+      + '      json.dump(d, f, indent=2, ensure_ascii=False); f.write("\\n"); f.flush(); os.fsync(f.fileno())\n'
+      + '    os.replace(tmp, p)\n'
+      + '  except Exception:\n'
+      + '    if os.path.exists(tmp):\n'
+      + '      try: os.remove(tmp) \n'
+      + '      except Exception: pass\n'
+      + '    sys.exit(1)\n'
       + 'sys.exit(0)\' 2>/dev/null || exit 1; exit 0';
     const ps = "param($src); $d = Join-Path $env:USERPROFILE '.claude'; if (-not (Test-Path -LiteralPath $d)) { exit 3 }; "
       + "$t = Join-Path $d 'pixel-hq-statusline.sh'; Copy-Item -LiteralPath $src -Destination $t -Force; "
@@ -1413,33 +1458,33 @@ export default class Agents extends View {
     const src = `${appHome()}/mods/company-agents/claude-statusline.sh`;
     const sh = 'SRC="$1"; D="$HOME/.gemini/antigravity-cli"; [ -d "$D" ] || exit 3; T="$D/pixel-hq-statusline.sh"; '
       + 'cp "$SRC" "$T" && chmod +x "$T" || exit 1; '
-      + 'python3 -c \'import json, os, sys, time; p = os.path.expanduser("~/.gemini/antigravity-cli/settings.json"); '
-      + 'cmd = "sh " + os.path.expanduser("~/.gemini/antigravity-cli/pixel-hq-statusline.sh"); '
-      + 'd = None; '
-      + 'if os.path.exists(p): '
-      + '  for _ in range(5): '
-      + '    try: '
-      + '      with open(p, "r", encoding="utf-8") as f: d = json.load(f); '
-      + '      break; '
-      + '    except Exception: time.sleep(0.2); '
-      + '  if d is None: sys.exit(1); '
-      + 'else: d = {}; '
-      + 'cur = d.get("statusLine"); '
-      + 'cur_cmd = cur.get("command") if isinstance(cur, dict) else str(cur or ""); '
-      + 'cur_en = cur.get("enabled", True) if isinstance(cur, dict) else True; '
-      + 'if cur_cmd == cmd and cur_en is True: sys.exit(0); '
-      + 'if not cur or "pixel-hq" in cur_cmd or "statusline-probe" in cur_cmd or "claude-statusline" in cur_cmd: '
-      + '  d["statusLine"] = {"type": "command", "command": cmd, "enabled": True}; '
-      + '  tmp = f"{p}.tmp.{os.getpid()}"; '
-      + '  try: '
-      + '    with open(tmp, "w", encoding="utf-8") as f: '
-      + '      json.dump(d, f, indent=2); f.flush(); os.fsync(f.fileno()); '
-      + '    os.replace(tmp, p); '
-      + '  except Exception: '
-      + '    if os.path.exists(tmp): '
-      + '      try: os.remove(tmp) '
-      + '      except Exception: pass; '
-      + '    sys.exit(1); '
+      + 'python3 -c \'import json, os, sys, time\np = os.path.expanduser("~/.gemini/antigravity-cli/settings.json")\n'
+      + 'cmd = "sh " + os.path.expanduser("~/.gemini/antigravity-cli/pixel-hq-statusline.sh")\n'
+      + 'd = None\n'
+      + 'if os.path.exists(p):\n'
+      + '  for _ in range(5):\n'
+      + '    try:\n'
+      + '      with open(p, "r", encoding="utf-8") as f: d = json.load(f)\n'
+      + '      break\n'
+      + '    except Exception: time.sleep(0.2)\n'
+      + '  if d is None: sys.exit(1)\n'
+      + 'else: d = {}\n'
+      + 'cur = d.get("statusLine")\n'
+      + 'cur_cmd = cur.get("command") if isinstance(cur, dict) else str(cur or "")\n'
+      + 'cur_en = cur.get("enabled", True) if isinstance(cur, dict) else True\n'
+      + 'if cur_cmd == cmd and cur_en is True: sys.exit(0)\n'
+      + 'if not cur or "pixel-hq" in cur_cmd or "statusline-probe" in cur_cmd or "claude-statusline" in cur_cmd:\n'
+      + '  d["statusLine"] = {"type": "command", "command": cmd, "enabled": True}\n'
+      + '  tmp = f"{p}.tmp.{os.getpid()}"\n'
+      + '  try:\n'
+      + '    with open(tmp, "w", encoding="utf-8") as f:\n'
+      + '      json.dump(d, f, indent=2, ensure_ascii=False); f.write("\\n"); f.flush(); os.fsync(f.fileno())\n'
+      + '    os.replace(tmp, p)\n'
+      + '  except Exception:\n'
+      + '    if os.path.exists(tmp):\n'
+      + '      try: os.remove(tmp) \n'
+      + '      except Exception: pass\n'
+      + '    sys.exit(1)\n'
       + 'sys.exit(0)\' 2>/dev/null || exit 1; exit 0';
     const ps = "param($src); $d = Join-Path $env:USERPROFILE '.gemini\\antigravity-cli'; if (-not (Test-Path -LiteralPath $d)) { exit 3 }; "
       + "$t = Join-Path $d 'pixel-hq-statusline.sh'; Copy-Item -LiteralPath $src -Destination $t -Force; "
@@ -1544,6 +1589,7 @@ export default class Agents extends View {
   render(cx) {
     const t = theme();
     if (props()?.sortMenu) return this.sortMenu(t);
+    if (props()?.changelog) return this.changelog(t);
     if (props()?.needsYou) return this.needsYou(t);
     if (props()?.workload) return this.workloadView(t);
     if (props()?.today) return this.todayView(t);
@@ -1578,8 +1624,12 @@ export default class Agents extends View {
     // it, it gets no row of its own, unless it's pinned.
     const nested = new Set(collapsed ? [] : list.flatMap((a) => this.tree(all, a.address).map((s) => s.t.address)));
     list = list.filter((a) => a.pinned || !nested.has(a.address));
-    // Each floor is its own office: only the agents of the shown space sit here.
-    const activeId = spaces().find((x) => x.active)?.id;
+    // Each floor is its own office: only the agents of the shown space sit here,
+    // unless the user toggles All Spaces in the header or the layout passes { "allSpaces": true }.
+    const allSpacesPref = shared("pixel-hq.allSpaces");
+    const allSpaces = typeof allSpacesPref === "boolean" ? allSpacesPref : props()?.allSpaces === true;
+    const toggleAllSpaces = () => setShared("pixel-hq.allSpaces", !allSpaces);
+    const activeId = allSpaces ? null : spaces().find((x) => x.active)?.id;
     const settledFloor = activeId ? (settledBySpace.get(activeId) ?? 0) : settledCount;
     if (activeId) list = list.filter((a) => a.space === activeId);
     const tabCounts = new Map();
@@ -1815,17 +1865,18 @@ export default class Agents extends View {
     const pick = P0.find((p) => p.cols * p.rows >= nAgents) ?? P0[P0.length - 1];
     const S = pick.sc, PET = pick.P, petW = pick.pw, cellW = pick.cw, cellH = pick.ch;
     const kk = (v) => Math.round(v * S);
-    const fieldH = Math.max(0, sz.height - fieldTop - cellH);
     const endDrag = (cx) => {
       const d = this.drag;
       if (!d) return;
       this.drag = null;
       if (!d.moved) {
         const clicked = list.find((x) => x.address === d.addr);
+        const otherSpace = Boolean(allSpaces && clicked && clicked.space !== focused()?.space);
         const isLongIdle = clicked?.status === "idle" && this.waitOf(clicked.address, clicked.status, now) >= IDLE_SNOOZE;
-        if (isLongIdle) this.nudge(clicked, cx);
+        if (isLongIdle) this.nudge(clicked, cx, otherSpace);
+        else if (otherSpace) run("agent.focus", { terminal: clicked.address });
         else run("pane.focus", { pane: d.pane });
-      } else localStorage.setItem("petpos", JSON.stringify(this.petpos));
+      } else { this.gridDrop?.(d.addr); localStorage.setItem("petpos", JSON.stringify(this.petpos)); }
       cx.notify();
     };
     const ROLES = (a) => ((shared("pixel-hq.names") ?? {})[a.pane]?.role ?? agentOf(a.program?.key, tabNameOf(a))?.role ?? "").toLowerCase();
@@ -1840,21 +1891,45 @@ export default class Agents extends View {
     const seated = list.slice(0, pick.cols * pick.rows);
     const shownSet = new Set(seated.map((x) => x.address));
     const order = stable.filter((x) => shownSet.has(x));
-    const colsUsed = Math.min(pick.cols, Math.max(2, Math.ceil(seated.length / pick.rows)));
-    const rowsUsed = Math.ceil(seated.length / colsUsed);
+    // macOS desktop grid: a fixed cols x rows grid of cells, one desk per cell. A dragged desk moves freely and lands in the
+    // nearest free cell; desks never placed by hand fill the free cells left to right, top to bottom.
+    const gCols = pick.cols, gRows = pick.rows;
+    // Room for the cubicle panels (9 units each side) and the server rack (11 units right), so an edge desk shows them.
+    const cellXY = (k) => [Math.max(kk(10), Math.min(sz.width - petW - kk(12), ((k % gCols) + 0.5) * sz.width / gCols - petW / 2)), fieldTop + Math.floor(k / gCols) * cellH];
+    const taken = new Set(), cellOf = new Map();
+    const nearest = (x, y) => {
+      let best = -1, bd = Infinity;
+      for (let k = 0; k < gCols * gRows; k++) {
+        if (taken.has(k)) continue;
+        const [cx0, cy0] = cellXY(k), dd = (cx0 - x) ** 2 + (cy0 - y) ** 2;
+        if (dd < bd) { bd = dd; best = k; }
+      }
+      return best;
+    };
+    const claim = (addr, k) => { taken.add(k); cellOf.set(addr, k); };
+    const dragging = this.drag?.moved ? this.drag.addr : null;
+    for (const addr of order) { const own = this.petpos[addr]; if (own && addr !== dragging) claim(addr, nearest(own[0] * sz.width, own[1] * sz.height)); }
+    // Cells are numbered row-major, so the lowest free index is the next cell left to right, top to bottom.
+    const firstFree = () => { let k = 0; while (taken.has(k)) k++; return k; };
+    for (const addr of order) if (!cellOf.has(addr) && addr !== dragging) claim(addr, firstFree());
+    // Pin everyone to the cell they show in now, so a drag never shuffles the other desks.
+    this.pinAll = () => { for (const [o, k] of cellOf) { const [x, y] = cellXY(k); this.petpos[o] = [x / sz.width, y / sz.height]; } };
+    this.gridDrop = (addr) => {
+      this.pinAll();
+      const own = this.petpos[addr];
+      if (!own) return;
+      const k = nearest(own[0] * sz.width, own[1] * sz.height);
+      if (k < 0) return;
+      const [x, y] = cellXY(k);
+      this.petpos[addr] = [x / sz.width, y / sz.height];
+    };
     const hidden = list.length - seated.length;
     const posOf = new Map();
     const monoF = "JetBrains Mono";
     const pets = seated.map((a, i) => {
-      // A pet keeps its desk: slots follow a stable order, not the status sort.
-      const slot = order.indexOf(a.address);
-      const sx = ((slot % colsUsed) + 0.5) / colsUsed;
-      const sy = rowsUsed > 1 ? (Math.floor(slot / colsUsed) + ((slot % colsUsed) % 2) * (rowsUsed < 3 ? 0.12 : 0)) / (rowsUsed - 1 + (rowsUsed < 3 ? 0.12 : 0)) : 0;
-      const lap = 0;
+      // A pet keeps its desk: cells follow a stable order, not the status sort. The one being dragged follows the pointer.
       const own = this.petpos[a.address];
-      // Room for the cubicle panels (9 units each side) and the server rack (11 units right), so an edge desk shows them.
-      const left = own ? own[0] * sz.width : Math.max(kk(10), Math.min(sz.width - petW - kk(12), sz.width * Math.min(0.92, sx + lap) - petW / 2));
-      const top = own ? own[1] * sz.height : fieldTop + fieldH * Math.min(1, sy + lap);
+      const [left, top] = a.address === dragging && own ? [own[0] * sz.width, own[1] * sz.height] : cellXY(cellOf.get(a.address));
       posOf.set(a.address, { x: left + petW / 2, y: top + PET * 0.5 });
       const ctx = contextOf.get(a.address);
       const ctxPct = ctx?.pct ?? null;
@@ -2012,7 +2087,7 @@ export default class Agents extends View {
         })
         .on_mouse_up("left", (_e, cx) => endDrag(cx))
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openFigures(a.space_name); })
-        .tooltip(`${a.program?.name ?? ""} · ${isUrge ? `idle for ${duration(waited)} · click to focus` : isSnooze ? `snoozing (${duration(waited)}) · click to focus` : a.status} · ${text}${branch ? ` · ${branch}` : ""}${clTip ? ` · ${clTip}` : ""}${ctx ? ` · ${vitalsTip(ctx)}` : ""}${act.interns.length ? ` · ${act.interns.length} sub-agent${act.interns.length > 1 ? "s" : ""}` : ""}${act.jobs ? ` · ${act.jobs} shell job${act.jobs > 1 ? "s" : ""}${act.long ? ` (${act.long} over a minute)` : ""}` : ""} · drag to move`)
+        .tooltip(`${a.program?.name ?? ""} · ${isUrge ? `idle for ${duration(waited)} · click to focus` : isSnooze ? `snoozing (${duration(waited)}) · click to focus` : a.status} · ${text}${allSpaces && a.space_name && text !== a.space_name ? ` [${a.space_name}]` : ""}${branch ? ` · ${branch}` : ""}${clTip ? ` · ${clTip}` : ""}${ctx ? ` · ${vitalsTip(ctx)}` : ""}${act.interns.length ? ` · ${act.interns.length} sub-agent${act.interns.length > 1 ? "s" : ""}` : ""}${act.jobs ? ` · ${act.jobs} shell job${act.jobs > 1 ? "s" : ""}${act.long ? ` (${act.long} over a minute)` : ""}` : ""} · drag to move`)
         .child(seat)
         .child(div().mt(6).max_w(Math.max(petW + 22, cellW - 4)).px(5).h(15).flex().items_center()
           .bg(this.hint?.addr === a.address ? "#cba6f7" : cl ? (cl.kind === "file" ? "#ff5370" : "#f9b84a") : a.focused || (q && hitOf(a)) ? "#f9e2af" : hot ? "#f38ba8" : isUrge ? "#fab387" : isSnooze ? "#45475a" : "#0f111acc")
@@ -2070,6 +2145,8 @@ export default class Agents extends View {
         const d = this.drag;
         if (!d) return;
         if (!d.moved && Math.hypot(e.position.x - d.sx, e.position.y - d.sy) < 4) return;
+        // Pin before the first move: once the dragged desk leaves its cell, unpinned desks would re-fill from cell 0.
+        if (!d.moved) this.pinAll?.();
         d.moved = true;
         const z = Number(settings()?.zoom) > 0 ? Number(settings().zoom) : 1;
         const x = Math.max(0, Math.min(sz.width - petW, (e.local_position.x - d.dx) / z));
@@ -2078,7 +2155,7 @@ export default class Agents extends View {
         cx.notify();
       })
       .on_mouse_up("left", (_e, cx) => endDrag(cx))
-      .on_mouse_down("right", () => { this.petpos = {}; localStorage.removeItem("petpos"); })
+      .on_mouse_down("right", (_e, cx) => { this.petpos = {}; localStorage.removeItem("petpos"); cx.notify(); })
       // Sizes arrive in window pixels, but everything drawn here is in the mod's own units, which Herdr scales by the zoom: divide
       // it out, or at zoom 1.2 the wall is drawn 20% too wide and its right corner (rack and monitor desk) falls off the edge.
       .on_size_change((s, cx) => {
@@ -2139,6 +2216,30 @@ export default class Agents extends View {
     const magnifier = (c) => div().relative().w(15).h(15).flex_none().children(MAG.map(([x, y, w, h]) => div().absolute().left(x * 1.5).top(y * 1.5).w(w * 1.5).h(h * 1.5).bg(c)));
     const corgi = image("mods/company-brand/logo.png").size(24).flex_none();
     const mono = "JetBrains Mono";
+    const allSpacesToggle = (id, iconSize, tip) => {
+      const cell = Math.floor((iconSize - 2) / 2);
+      const step = cell + 2;
+      const cells = [[0, 0], [step, 0], [0, step], [step, step]];
+      return div()
+        .id(id)
+        .w(18)
+        .h(18)
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_none()
+        .cursor_pointer()
+        .border_1()
+        .border_color(allSpaces ? "#89b4fa" : "#00000000")
+        .bg(allSpaces ? "#89b4fa22" : "#00000000")
+        .hover((s) => s.bg(allSpaces ? "#89b4fa33" : "#313244"))
+        .tooltip(tip)
+        .on_click(toggleAllSpaces)
+        .child(div().relative().w(iconSize).h(iconSize).flex_none().children(
+          cells.map(([x, y], idx) =>
+            div().absolute().left(x).top(y).w(cell).h(cell).bg(allSpaces ? "#89b4fa" : idx === 0 ? "#a6adc8" : "#585b70")),
+        ));
+    };
 
     return v_flex()
       .id("farm-root")
@@ -2152,10 +2253,10 @@ export default class Agents extends View {
         el.child(div().px(10).pt(10).pb(2).flex_none().child(
           div().relative().h(30).w_full().child(div().absolute().left(2).right(2).bottom(-2).h(2).bg("#11111b"))
             .children(frame("#45475a", "#181825"))
-            .child(h_flex().size_full().px(10).gap(8).items_center().justify_between()
-              .child(h_flex().min_w(0).gap(7).items_center().child(corgi)
-                .child(div().min_w(0).truncate().font_family(mono).font_bold().text_size(10).text_color("#89b4fa").child("ENGINEERING FLOOR")))
-              .child(h_flex().gap(10).items_center().flex_none()
+            .child(h_flex().size_full().px(8).gap(6).items_center().justify_between()
+              .child(h_flex().min_w(0).gap(6).items_center().child(corgi)
+                .child(div().min_w(0).truncate().font_family(mono).font_bold().text_size(10).text_color("#89b4fa").child(allSpaces ? `ALL SPACES · ${list.length}` : "ENGINEERING FLOOR")))
+              .child(h_flex().gap(7).items_center().flex_none()
                 .when(blockedAll.length > 0, (el) => el.child(div().id("ag-needs-you").relative().w(14).h(14).flex_none().cursor_pointer()
                   .tooltip(`${blockedAll.length} ${blockedAll.length === 1 ? "agent needs" : "agents need"} you · open the list`)
                   .on_click(() => this.openNeedsYou())
@@ -2167,6 +2268,7 @@ export default class Agents extends View {
                   .tooltip("Hire staff: a new agent in its own git worktree")
                   .on_click((_e, cx) => this.openHire(cx))
                   .children([[5, 1, 4, 12], [1, 5, 12, 4]].map(([x, y, w, h]) => div().absolute().left(x).top(y).w(w).h(h).bg(this.hiring.open ? "#f9e2af" : "#89b4fa"))))
+                .child(allSpacesToggle("ag-all-spaces", 12, allSpaces ? "All spaces: ON (showing every floor) · click for active space" : "All spaces: OFF (active floor only) · click to show all spaces"))
                 .child(div()
                   .id("ag-figures")
                   .text_color(t.dim)
@@ -2223,8 +2325,10 @@ export default class Agents extends View {
         el.child(
           h_flex()
             .h(28)
+            .px(4)
             .items_center()
-            .justify_center()
+            .justify_around()
+            .child(allSpacesToggle("ag-all-spaces-rail", 10, allSpaces ? "All spaces: ON · click for active space" : "All spaces: OFF · click for all spaces"))
             .child(
               div()
                 .id("collapse")

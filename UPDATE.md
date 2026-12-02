@@ -8,18 +8,17 @@ What lives in your install (`~/.config/herdr-app/`):
 | Path | What it is |
 | --- | --- |
 | `layouts/pixel-hq.json` | the layout |
+| `layouts/pixel-hq.svg` | the layout's picture in Settings > Look |
 | `themes/pixel-hq.json` | the terminal theme |
 | `mods/company-agents/`, `company-brand/`, `company-pane/`, `company-spaces/`, `company-status/`, `company-switcher/`, `company-hotkeys/`, `company-music/` | the mods |
 
 ## 1. Press Update now
 
-When a newer version is out, the office shows an **Update now** button. It opens a small window that lists the files on this repo's `main` branch (GitHub API, with a built-in list as fallback), downloads them from `raw.githubusercontent.com`, and overwrites only the installed files that changed: `layouts/pixel-hq.json`, `themes/pixel-hq.json` and the `company-*` mods. It always installs the newest version, never one release at a time. When it says **Successfully updated**, press **Reload Layout** (or **Done**).
-
-Writing the new `company-agents` files makes Herdr reload that mod, the update window included; the window notices the finished update and stays on the success message instead of starting over. Updates made by 1.4.5 and older ran a second, harmless pass instead.
+Click the update pill in the status bar when a new version is available. Pixel HQ downloads the tagged release from GitHub in the background and writes only the files that changed. The status bar shows when the update is running, and a notification reports the result. If the update fails, click the update pill again to retry.
 
 ## Or ask your agent
 
-If the download fails, the window offers **Retry Auto-Update** or **Use Agent Tab**, which opens an agent on this prompt. You can also paste it into any agent yourself. An agent never overwrites existing files unless you say so, which is why the prompt says so:
+The first tagged release also appears in older updaters. Use the existing update button or toast to switch to tagged updates. You can also ask an agent to install the update with this prompt:
 
 > Read ~/.config/herdr-app/AGENTS.md, then update my Pixel HQ layout to the latest version from herdr.dev/layouts/bnhan2710/pixel-hq. Overwriting my installed pixel-hq files is intended; keep my other layouts and mods.
 
@@ -39,8 +38,7 @@ The agent follows the rules in `~/.config/herdr-app/AGENTS.md`: it reads the new
 
 ## What changed?
 
-Read the [commit list](https://github.com/bnhan2710/pixel-hq/commits/main) before you update. The pets and the room are drawn in
-`mods/company-agents/duck.js` and `scene.js`; `RECIPE.md` describes the current look in full.
+Click **Changelog** in the status bar to see what changes between your installed version and the available update. If you skip versions, the changelog includes the published changes from each version in between. After installing, you can still review that update offline.
 
 ## Going back
 
@@ -48,4 +46,17 @@ Ask your agent: "Read ~/.config/herdr-app/AGENTS.md, then put my Pixel HQ back t
 
 ## For the maintainer: announcing a release
 
-Installed copies check `mods/company-agents/version.json` on `main` for a newer `version` (and show `notes` as the "what's new" line). To tell everyone, raise `version` there (for example `1.1.0` to `1.2.0`), edit `notes`, and push. Nothing else is needed.
+To ship a new version, use the web form under GitHub Actions:
+
+Under **Actions → create & publish release**, click **Run workflow**:
+- **tag**: Leave blank to automatically bump the latest version tag (`patch`, `minor`, or `major`), or specify an explicit version (e.g. `v1.8.11`).
+- **bump_type**: Pick `patch`, `minor`, or `major` when `tag` is blank.
+- **changelog_source**:
+  - `gemini`: Summarizes pull requests using Gemini 3.5 Flash-Lite into categorized, plain-English release notes with contributor credits and PR links.
+  - `github`: Uses GitHub's raw auto-generated release notes.
+  - `manual`: Uses your custom release notes directly.
+- **custom_notes**: Optional header note (when using `gemini` or `github`), or full changelog (when using `manual`).
+- **urgent**: Toggle on to mark with an `[urgent]` banner for high-priority updates.
+- **draft**: Checked by default to create a draft release, giving you a direct link to review and edit the generated notes in GitHub's release editor before publishing. Uncheck to publish and tag immediately.
+
+Set `GEMINI_API_KEY` once under **Settings → Secrets and variables → Actions** to enable plain-English release notes. Pixel HQ takes the version from the published release tag, downloads that commit, and shows the release description in **Changelog**.

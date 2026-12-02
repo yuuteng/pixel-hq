@@ -3,6 +3,117 @@ import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { theme, run, shared, setShared, closeOverlay, checking, appHome, exec, window, props, readTextFile, writeTextFile, settings } from "herdr";
 
 const MONO = "JetBrains Mono, Menlo, monospace";
+const VOLUME_KEY = "pixel-hq.music.volume";
+const VOLUME_STEP = 10;
+const SETUP_KEY = "pixel-hq.music-setup";
+const SEARCH_SOURCE_KEY = "pixel-hq.music-search.source";
+const SEARCH_STATE_KEY = "pixel-hq.music-search";
+const SEARCH_LIMIT = 8;
+const INSTALL_TIMEOUT = 600000;
+const INSTALL_EXIT_MARKER = "PIXEL_HQ_INSTALL_EXIT=";
+const INSTALLER_NAMES = { macos: "Homebrew", linux: "pip / system packages", windows: "pip / WinGet" };
+const LINUX_INSTALL = `
+export PIP_NO_INPUT=1 PYTHONUNBUFFERED=1
+install_system() {
+  package=$1
+  if command -v apt-get >/dev/null && {
+    printf 'Installing %s with APT\\n' "$package"
+    { [ "$package" != ffmpeg ] || sudo -n apt-get update; } &&
+      sudo -n apt-get install -y "$package"
+  }; then
+    return 0
+  fi
+  if command -v dnf >/dev/null && {
+    printf 'Installing %s with DNF\\n' "$package"
+    sudo -n dnf install -y "$package"
+  }; then
+    return 0
+  fi
+  if command -v pacman >/dev/null; then
+    printf 'Installing %s with Pacman\\n' "$package"
+    sudo -n pacman -S --noconfirm "$package"
+    return $?
+  fi
+  return 1
+}
+install_ytdlp() {
+  for python in python3 python; do
+    command -v "$python" >/dev/null || continue
+    printf 'Installing yt-dlp with %s -m pip\\n' "$python"
+    "$python" -m pip install --upgrade yt-dlp && return 0
+  done
+  for pip in pip3 pip; do
+    command -v "$pip" >/dev/null || continue
+    printf 'Installing yt-dlp with %s\\n' "$pip"
+    "$pip" install --upgrade yt-dlp && return 0
+  done
+  install_system yt-dlp
+}
+status=0
+for target do
+  case "$target" in
+    ffmpeg) install_system ffmpeg || status=$? ;;
+    yt-dlp) install_ytdlp || status=$? ;;
+  esac
+done
+exit "$status"`;
+
+function powerShellArgs(script) {
+  return ["-NoProfile", "-NonInteractive", "-Command", script];
+}
+
+function powerShellString(value) {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+function windowsInstallScript(logPath, packages) {
+  const targets = packages.map(powerShellString).join(", ");
+  return `
+$log = [System.IO.StreamWriter]::new(${powerShellString(logPath)}, $false, [System.Text.UTF8Encoding]::new($false))
+$log.AutoFlush = $true
+$env:PIP_NO_INPUT = '1'
+$env:PYTHONUNBUFFERED = '1'
+$wingetArgs = @('install', '--exact', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity', '--id')
+function Invoke-Installer($command, [string[]]$arguments) {
+  if (-not (Get-Command $command -CommandType Application -ErrorAction SilentlyContinue)) {
+    $log.WriteLine('Command unavailable: ' + $command)
+    return 1
+  }
+  $log.WriteLine('Running ' + $command + ' ' + ($arguments -join ' '))
+  & $command @arguments 2>&1 | ForEach-Object {
+    $line = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ }
+    if ($line) { $log.WriteLine($line) }
+  }
+  return $LASTEXITCODE
+}
+function Install-YtDlp {
+  foreach ($python in @('python', 'py', 'python3')) {
+    if ((Invoke-Installer $python @('-m', 'pip', 'install', '--upgrade', 'yt-dlp')) -eq 0) { return 0 }
+  }
+  foreach ($pip in @('pip', 'pip3')) {
+    if ((Invoke-Installer $pip @('install', '--upgrade', 'yt-dlp')) -eq 0) { return 0 }
+  }
+  return (Invoke-Installer 'winget' ($wingetArgs + 'yt-dlp.yt-dlp'))
+}
+$status = 0
+try {
+  foreach ($target in @(${targets})) {
+    if ($target -eq 'ffmpeg') {
+      $code = Invoke-Installer 'winget' ($wingetArgs + 'Gyan.FFmpeg')
+    } else {
+      $code = Install-YtDlp
+    }
+    if ($code -ne 0) { $status = $code }
+  }
+} catch {
+  $log.WriteLine([string]$_)
+  $status = 1
+} finally {
+  $log.WriteLine('${INSTALL_EXIT_MARKER}' + $status)
+  $log.Dispose()
+}
+exit $status`;
+}
 
 const notch = (c, [l, r, t, b]) => [
   div().absolute().left(l + 2).right(r + 2).top(t).bottom(b).bg(c),
@@ -74,7 +185,9 @@ async function getPythonBin() {
   if (detectedPythonBin) return detectedPythonBin;
   const script = `${appHome()}/mods/company-music/player.py`;
   const isWin = window()?.platform === "windows" || appHome().includes(":") || appHome().includes("\\");
+  const isMac = window()?.platform === "macos";
   const candidates = isWin ? ["python", "py", "python3"] : ["python3", "python"];
+  if (isMac) candidates.unshift("/opt/homebrew/bin/python3", "/usr/local/bin/python3");
   for (const bin of candidates) {
     const r = await exec(bin, [script, "check"], { timeout: 4000 }).catch(() => null);
     if (r?.stdout && r.stdout.includes('"status"')) {
@@ -82,12 +195,12 @@ async function getPythonBin() {
       return bin;
     }
   }
-  detectedPythonBin = candidates[0];
-  return detectedPythonBin;
+  return null;
 }
 
 async function runPlayer(args, timeout = 15000) {
   const bin = await getPythonBin();
+  if (!bin) return null;
   const script = `${appHome()}/mods/company-music/player.py`;
   const r = await exec(bin, [script, ...args], { timeout }).catch(() => null);
   if (!r?.stdout) return null;
@@ -104,6 +217,14 @@ function flipPause(cur, pause) {
   const now = Date.now() / 1000;
   const pos = typeof cur.position === "number" ? cur.position + (cur.playing && cur.positionAt ? Math.max(0, now - cur.positionAt) : 0) : cur.position;
   return { ...cur, playing: !pause, status: pause ? "paused" : "playing", position: pos, positionAt: now };
+}
+
+async function findHomebrew() {
+  for (const bin of ["/opt/homebrew/bin/brew", "/usr/local/bin/brew", "brew"]) {
+    const result = await exec(bin, ["--version"], { timeout: 4000 }).catch(() => null);
+    if (result?.code === 0) return bin;
+  }
+  return null;
 }
 
 function formatTime(seconds) {
@@ -132,6 +253,16 @@ function isMusicBoxHidden() {
   return false;
 }
 
+function normalizePlayableUrl(raw) {
+  const text = (raw || "").trim();
+  if (!text) return null;
+  if (/^https?:\/\//i.test(text)) return text;
+  if (!/\s/.test(text) && /^(?:www\.)?(?:youtube\.com\/|youtu\.be\/|music\.youtube\.com\/|soundcloud\.com\/)/i.test(text)) {
+    return `https://${text}`;
+  }
+  return null;
+}
+
 const PRESETS = [
   { id: "somafm-chill", title: "SomaFM Groove Salad", desc: "Ambient & Downtempo", url: "https://ice2.somafm.com/groovesalad-128-mp3", tag: "Direct MP3" },
   { id: "nightwave", title: "Nightwave Plaza", desc: "Vaporwave & City Pop", url: "https://radio.plaza.one/mp3", tag: "Direct MP3" },
@@ -142,6 +273,19 @@ const PRESETS = [
 export default class CompanyMusic extends View {
   init(_props, cx) {
     this.error = null;
+    this.searchError = null;
+    this.searching = false;
+    this.searchReqId = 0;
+    this.selectedSearchIdx = -1;
+    const savedSource = shared(SEARCH_SOURCE_KEY);
+    const savedSearch = shared(SEARCH_STATE_KEY);
+    const hasSavedSearch = Boolean(savedSearch && Array.isArray(savedSearch.results));
+    this.searchResults = hasSavedSearch ? savedSearch.results : null;
+    this.searchSource = (hasSavedSearch ? savedSearch.source : savedSource) === "soundcloud" ? "soundcloud" : "youtube";
+    const initialQuery = hasSavedSearch ? String(savedSearch.query || "") : "";
+    this.volumeError = null;
+    this.volumeTarget = null;
+    this.volumeBusy = false;
     this.busy = false;
     this.depStatus = null;
     cx.spawn(async (cx) => {
@@ -149,31 +293,33 @@ export default class CompanyMusic extends View {
     });
     this.showGuide = false;
     this.guideTab = window()?.platform === "windows" ? "windows" : window()?.platform === "macos" ? "macos" : "linux";
-    this.installing = false;
     this.installMsg = null;
     this.installSuccess = null;
+    this.installProgress = null;
+    this.readingInstallProgress = false;
     this.history = shared("pixel-hq.music")?.history || [];
     const curMusic = shared("pixel-hq.music");
     if (curMusic?.error && curMusic.status !== "error") {
       setShared("pixel-hq.music", { ...curMusic, error: null });
     }
 
-    this.urlInput = InputState.new({ placeholder: "Paste YouTube, SoundCloud, or direct audio stream URL..." });
-    this.urlInput.on("submit", (_e, cx) => this.play(this.urlInput.value(), null, cx));
+    this.urlInput = InputState.new({ placeholder: "Search songs or paste a link...", value: initialQuery });
+    this.urlInput.on("change", (_e, cx) => {
+      this.selectedSearchIdx = -1;
+      cx.notify();
+    });
+    this.urlInput.on("submit", (_e, cx) => {
+      const selected = this.selectedSearchIdx >= 0 ? this.searchResults?.[this.selectedSearchIdx] : null;
+      if (selected) {
+        this.play(selected.url, selected.title, cx);
+        return;
+      }
+      this.submitInput(cx);
+    });
 
     this.handle = cx.focus_handle();
     this.handle.focus();
     this.urlInput.focus();
-
-    const setup = shared("pixel-hq.music-setup");
-    if (setup?.installing) {
-      if (!setup.startedAt || Date.now() - setup.startedAt > 180000) {
-        setShared("pixel-hq.music-setup", { installing: false, msg: null });
-      } else {
-        this.installing = true;
-        this.installMsg = setup.msg;
-      }
-    }
 
     if (checking()) return;
 
@@ -181,6 +327,7 @@ export default class CompanyMusic extends View {
     this.checkDeps(cx);
     this.loadHistory(cx);
     this.syncStatus(cx);
+    this.pollSetup(cx);
 
     // The play queue of a playlist (YouTube list or Bilibili favorites): shown as a clickable track list.
     this.queue = null;
@@ -189,6 +336,7 @@ export default class CompanyMusic extends View {
     cx.timer.every(3000, (cx) => this.loadQueue(cx));
 
     cx.timer.every(1000, (cx) => {
+      if (this.installing) this.pollSetup(cx);
       const music = shared("pixel-hq.music");
       if (music?.playing) cx.notify();
     });
@@ -200,9 +348,145 @@ export default class CompanyMusic extends View {
     });
   }
 
+  get installing() {
+    return Boolean(shared(SETUP_KEY)?.installing);
+  }
+
+  renderInstallProgress(setup) {
+    const text = this.installProgress?.logPath === setup?.logPath && this.installProgress?.text;
+    return div()
+      .w_full()
+      .truncate()
+      .text_size(10)
+      .text_color("#a6adc8")
+      .tooltip(text || "Waiting for installer output…")
+      .child(text || "Waiting for installer output…");
+  }
+
+  pollSetup(cx) {
+    const setup = shared(SETUP_KEY);
+    if (!setup?.installing || this.readingInstallProgress) return;
+    const expiresAt = setup.expiresAt ?? setup.startedAt + 180000;
+    if (!setup.startedAt || Date.now() >= expiresAt) {
+      setShared(SETUP_KEY, null);
+      if (setup.logPath) this.removeInstallLog(setup);
+      this.installMsg = "Installation timed out. Click Re-check or use Open Terminal.";
+      if (setup.ytDlpOnly) this.error = "yt-dlp installation timed out. Try again or use Open Terminal.";
+      cx.notify();
+      return;
+    }
+    if (!setup.logPath || setup.verifying) return;
+
+    this.readingInstallProgress = true;
+    cx.spawn(async (cx) => {
+      try {
+        const result = await (setup.platform === "windows"
+          ? exec("powershell", powerShellArgs(`[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-Content -Tail 25 -Encoding UTF8 -LiteralPath ${powerShellString(setup.logPath)}`), { timeout: 3000 })
+          : exec("/usr/bin/tail", ["-c", "4096", setup.logPath], { timeout: 2000 })).catch(() => null);
+        const current = shared(SETUP_KEY);
+        if (current?.logPath !== setup.logPath || current.verifying || result?.code !== 0) return;
+        const lines = result.stdout.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+          .split(/[\r\n]+/).map((line) => line.trim()).filter((line) => /[\p{L}\p{N}]/u.test(line));
+        const lastLine = lines.pop();
+        const exitCode = lastLine?.startsWith(INSTALL_EXIT_MARKER) ? Number(lastLine.slice(INSTALL_EXIT_MARKER.length)) : null;
+        const detail = exitCode === null ? lastLine : lines.pop();
+        if (detail && (this.installProgress?.logPath !== setup.logPath || this.installProgress.text !== detail)) {
+          this.installProgress = { logPath: setup.logPath, text: detail };
+          cx.notify();
+        }
+        if (exitCode !== null) await this.finishInstall(setup, exitCode, cx);
+      } finally {
+        this.readingInstallProgress = false;
+      }
+    });
+  }
+
+  removeInstallLog(setup) {
+    const result = setup.platform === "windows"
+      ? exec("powershell", powerShellArgs(`Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath ${powerShellString(setup.logPath)}`), { timeout: 3000 })
+      : exec("/bin/rm", ["-f", setup.logPath], { timeout: 2000 });
+    result.catch(() => null);
+  }
+
+  async installDependencies(platform, packages, ytDlpOnly, cx) {
+    const startedAt = Date.now();
+    const setup = {
+      installing: true,
+      platform,
+      msg: `Installing ${packages.join(", ")} via ${INSTALLER_NAMES[platform]}...`,
+      startedAt,
+      expiresAt: startedAt + INSTALL_TIMEOUT + 15000,
+      logPath: `${appHome()}/.music-install-${startedAt}.log`,
+      ytDlpOnly
+    };
+    this.installMsg = null;
+    this.installSuccess = null;
+    this.installProgress = null;
+    setShared(SETUP_KEY, setup);
+    cx.notify();
+
+    let command = ["/bin/sh", "-c", LINUX_INSTALL, "pixel-hq-linux-install", ...packages];
+    if (platform === "macos") {
+      const brew = await findHomebrew();
+      if (shared(SETUP_KEY)?.logPath !== setup.logPath) return;
+      if (!brew) {
+        await this.finishInstall(setup, null, cx);
+        return;
+      }
+      command = [brew, "install", ...packages];
+    }
+
+    const script = `umask 077
+log=$1
+shift
+{
+  printf 'Starting installer…\\n'
+  NONINTERACTIVE=1 HOMEBREW_NO_COLOR=1 HOMEBREW_NO_EMOJI=1 "$@"
+  result=$?
+  printf '\\n${INSTALL_EXIT_MARKER}%s\\n' "$result"
+  exit "$result"
+} > "$log" 2>&1`;
+    const result = await (platform === "windows"
+      ? exec("powershell", powerShellArgs(windowsInstallScript(setup.logPath, packages)), { timeout: INSTALL_TIMEOUT })
+      : exec("/bin/sh", ["-c", script, "pixel-hq-install", setup.logPath, ...command], { timeout: INSTALL_TIMEOUT })).catch(() => null);
+    await this.finishInstall(setup, result?.code ?? -1, cx);
+  }
+
+  async finishInstall(setup, exitCode, cx) {
+    const current = shared(SETUP_KEY);
+    if (current?.logPath !== setup.logPath || current.verifying) return;
+    setShared(SETUP_KEY, {
+      ...setup,
+      verifying: true,
+      expiresAt: Date.now() + 25000,
+      msg: setup.ytDlpOnly ? "Verifying yt-dlp installation..." : "Verifying audio dependencies..."
+    });
+    try {
+      const deps = await this.checkDeps(cx);
+      if (shared(SETUP_KEY)?.logPath !== setup.logPath) return;
+      if (setup.ytDlpOnly && deps?.has_ytdlp) {
+        this.finishYtDlpInstall(cx);
+      } else if (!deps?.has_player || !deps?.has_ytdlp) {
+        const message = exitCode === null
+          ? "Homebrew was not found. Install Homebrew, then click Re-check."
+          : exitCode === 0
+            ? "Some dependencies are missing. See the Terminal commands below."
+            : "Automatic installation failed. Use the setup guide to install manually.";
+        this.installMsg = message;
+        if (setup.ytDlpOnly) this.error = `Could not install yt-dlp. ${message}`;
+      }
+    } finally {
+      if (shared(SETUP_KEY)?.logPath === setup.logPath) {
+        setShared(SETUP_KEY, null);
+        this.removeInstallLog(setup);
+      }
+    }
+  }
+
   async syncStatus(cx) {
+    if (this.volumeBusy) return;
     const res = await runPlayer(["status"], 15000);
-    if (!res) return;
+    if (!res || this.volumeBusy) return;
     if (Array.isArray(res.history)) {
       this.history = res.history;
     }
@@ -355,16 +639,24 @@ export default class CompanyMusic extends View {
   }
 
   async checkDeps(cx) {
+    detectedPythonBin = null;
     const res = await runPlayer(["check"], 4000);
-    if (!res) return;
-    this.depStatus = res;
+    if (!res) {
+      if (window()?.platform === "macos") {
+        this.depStatus = { platform: "darwin", has_player: false, has_ytdlp: false };
+        this.showGuide = true;
+        if (cx) cx.notify();
+      }
+      return;
+    }
+    this.depStatus = { ...res, has_python: true };
     this.showGuide = !res.has_player;
-    if (res.has_player) {
-      this.installing = false;
-      this.installMsg = null;
-      setShared("pixel-hq.music-setup", { installing: false, msg: null });
+    const setup = shared(SETUP_KEY);
+    if (setup?.installing && !setup.expiresAt && res.has_player && res.has_ytdlp) {
+      setShared(SETUP_KEY, null);
     }
     if (cx) cx.notify();
+    return this.depStatus;
   }
 
   async loadHistory(cx) {
@@ -384,7 +676,7 @@ export default class CompanyMusic extends View {
   }
 
   async openTerminal(targetOs, cx) {
-    const detectedPlatform = window()?.platform || (this.depStatus?.platform === "win32" ? "windows" : this.depStatus?.platform === "darwin" ? "macos" : "linux");
+    const detectedPlatform = this.platform();
     if (targetOs !== detectedPlatform) {
       this.installMsg = `Cannot open ${targetOs} terminal on ${detectedPlatform}. Switch to ${detectedPlatform} tab.`;
       if (cx) cx.notify();
@@ -399,182 +691,139 @@ export default class CompanyMusic extends View {
         exec("cmd.exe", ["/c", "start", "powershell", "-NoExit", "-Command", "winget install Gyan.FFmpeg yt-dlp.yt-dlp"]).catch(() => null);
       });
     } else if (targetOs === "macos") {
-      await exec("osascript", ["-e", 'tell application "Terminal" to do script "brew install ffmpeg yt-dlp"']).catch(() => null);
+      const brew = await findHomebrew();
+      const result = brew && await exec("osascript", ["-e", `tell application "Terminal" to do script "${brew} install python ffmpeg yt-dlp"`]).catch(() => null);
+      if (result?.code !== 0) {
+        this.installMsg = "Could not open Terminal for setup. Run the commands below in Terminal.";
+        if (cx) cx.notify();
+      }
     } else if (targetOs === "linux") {
       await exec("sh", ["-c", 'x-terminal-emulator -e "sudo apt-get install -y ffmpeg yt-dlp" || gnome-terminal -- bash -c "sudo apt-get install -y ffmpeg yt-dlp; exec bash" || xterm -e "sudo apt-get install -y ffmpeg yt-dlp"']).catch(() => null);
     }
   }
 
   async installYtDlpOnly(cx) {
-    if (this.installing) return;
-    this.installing = true;
-    this.installMsg = "Installing yt-dlp via pip (~3s)...";
-    this.installSuccess = null;
-    setShared("pixel-hq.music-setup", {
-      installing: true,
-      msg: this.installMsg,
-      startedAt: Date.now()
-    });
-    if (cx) cx.notify();
+    if (!this.installing) await this.installDependencies(this.platform(), ["yt-dlp"], true, cx);
+  }
 
-    const isWin = window()?.platform === "windows" || this.depStatus?.platform === "win32";
-    const isMac = window()?.platform === "macos" || this.depStatus?.platform === "darwin";
-
-    let ok = false;
-    const pyCandidates = isWin ? ["python", "python3", "py"] : ["python3", "python"];
-    for (const py of pyCandidates) {
-      this.installMsg = `Running ${py} -m pip install yt-dlp...`;
-      if (cx) cx.notify();
-      const r = await exec(py, ["-m", "pip", "install", "--upgrade", "yt-dlp"], { timeout: 45000 }).catch(() => null);
-      if (r?.code === 0) {
-        ok = true;
-        break;
-      }
-    }
-
-    if (!ok) {
-      const pipCandidates = isWin ? ["pip", "pip3"] : ["pip3", "pip"];
-      for (const pip of pipCandidates) {
-        this.installMsg = `Running ${pip} install yt-dlp...`;
-        if (cx) cx.notify();
-        const r = await exec(pip, ["install", "--upgrade", "yt-dlp"], { timeout: 45000 }).catch(() => null);
-        if (r?.code === 0) {
-          ok = true;
-          break;
-        }
-      }
-    }
-
-    if (!ok && isMac) {
-      this.installMsg = "Running brew install yt-dlp...";
-      if (cx) cx.notify();
-      const r = await exec("brew", ["install", "yt-dlp"], { timeout: 90000 }).catch(() => null);
-      if (r?.code === 0) ok = true;
-    } else if (!ok && isWin) {
-      this.installMsg = "Running winget install yt-dlp...";
-      if (cx) cx.notify();
-      const r = await exec("winget", ["install", "yt-dlp.yt-dlp", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"], { timeout: 90000 }).catch(() => null);
-      if (r?.code === 0) ok = true;
-    }
-
-    this.installMsg = "Verifying yt-dlp installation...";
-    if (cx) cx.notify();
-    await this.checkDeps(cx);
-
-    this.installing = false;
-    setShared("pixel-hq.music-setup", { installing: false, msg: null });
-
-    if (this.depStatus?.has_ytdlp) {
-      this.error = null;
-      this.installSuccess = "yt-dlp installed successfully! Starting playback...";
-      if (cx) cx.notify();
-      const val = this.urlInput.value()?.trim();
-      if (val) {
-        cx.timer.after(600, () => this.play(val, null, cx));
-      }
-      cx.timer.after(4000, () => {
-        this.installSuccess = null;
-        if (cx) cx.notify();
-      });
+  finishYtDlpInstall(cx) {
+    const val = this.urlInput?.value?.()?.trim();
+    const playableUrl = normalizePlayableUrl(val);
+    const music = shared("pixel-hq.music");
+    const failedTrackUrl = music?.status === "error" && music?.error?.includes("yt-dlp")
+      ? normalizePlayableUrl(music?.url)
+      : null;
+    const retryPlayUrl = playableUrl || failedTrackUrl;
+    this.error = null;
+    this.searchError = null;
+    if (retryPlayUrl) {
+      const startPlayback = !(music?.url === retryPlayUrl && (music.playing || music.status === "buffering"));
+      this.installSuccess = startPlayback
+        ? "yt-dlp installed successfully! Starting playback..."
+        : "yt-dlp installed successfully!";
+      if (startPlayback) cx.timer.after(600, (cx) => this.play(retryPlayUrl, null, cx));
+    } else if (val) {
+      this.installSuccess = "yt-dlp installed successfully! Searching...";
+      cx.timer.after(600, (cx) => this.search(val, cx));
     } else {
-      this.error = "Could not install yt-dlp automatically. Click Open Terminal below to install manually.";
-      if (cx) cx.notify();
+      this.installSuccess = "yt-dlp installed successfully!";
     }
+    cx.timer.after(4000, (cx) => {
+      this.installSuccess = null;
+      cx.notify();
+    });
+  }
+
+  submitInput(cx) {
+    const raw = this.urlInput?.value?.()?.trim();
+    if (!raw) return;
+    const playableUrl = normalizePlayableUrl(raw);
+    if (playableUrl) {
+      this.play(playableUrl, null, cx);
+    } else if (!this.searching) {
+      this.search(raw, cx);
+    }
+  }
+
+  setSearchSource(source, cx) {
+    const nextSource = source === "soundcloud" ? "soundcloud" : "youtube";
+    if (typeof this.urlInput?.focus === "function") this.urlInput.focus();
+    if (this.searchSource === nextSource) return;
+    this.searchSource = nextSource;
+    setShared(SEARCH_SOURCE_KEY, nextSource);
+    this.selectedSearchIdx = -1;
+    const raw = this.urlInput?.value?.()?.trim();
+    if (raw && !normalizePlayableUrl(raw) && (this.searchResults !== null || this.searchError || this.searching)) {
+      this.search(raw, cx);
+      return;
+    }
+    if (cx) cx.notify();
+  }
+
+  clearSearch(cx) {
+    this.searchReqId += 1;
+    this.searching = false;
+    this.searchError = null;
+    this.searchResults = null;
+    this.selectedSearchIdx = -1;
+    setShared(SEARCH_STATE_KEY, null);
+    if (typeof this.urlInput?.set_value === "function") this.urlInput.set_value("");
+    if (typeof this.urlInput?.focus === "function") this.urlInput.focus();
+    if (cx) cx.notify();
+  }
+
+  async search(query, cx) {
+    const cleanQuery = (query || "").trim();
+    if (!cleanQuery) return;
+    const reqId = ++this.searchReqId;
+    this.searching = true;
+    this.error = null;
+    this.searchError = null;
+    this.selectedSearchIdx = -1;
+    if (cx) cx.notify();
+
+    try {
+      const res = await runPlayer(["search", cleanQuery, this.searchSource, String(SEARCH_LIMIT)], 20000);
+      if (reqId !== this.searchReqId) return;
+      if (!res) {
+        this.searchError = "Could not search right now. Please try again.";
+      } else if (res.status === "error") {
+        this.searchError = res.error || "Could not search right now. Please try again.";
+      } else {
+        this.searchError = null;
+        this.searchResults = Array.isArray(res.results) ? res.results : [];
+        setShared(SEARCH_STATE_KEY, {
+          query: cleanQuery,
+          source: this.searchSource,
+          results: this.searchResults,
+        });
+      }
+    } finally {
+      if (reqId === this.searchReqId) {
+        this.searching = false;
+        if (cx) cx.notify();
+      }
+    }
+  }
+
+  platform() {
+    return window()?.platform || (this.depStatus?.platform === "win32" ? "windows" : this.depStatus?.platform === "darwin" ? "macos" : "linux");
   }
 
   async runAutoInstall(targetOs, cx) {
     if (this.installing) return;
-
-    const detectedPlatform = window()?.platform || (this.depStatus?.platform === "win32" ? "windows" : this.depStatus?.platform === "darwin" ? "macos" : "linux");
+    const detectedPlatform = this.platform();
     if (targetOs !== detectedPlatform) {
       this.installMsg = `Cannot run ${targetOs} package manager on ${detectedPlatform}. Switch to ${detectedPlatform} tab.`;
-      if (cx) cx.notify();
+      cx.notify();
       return;
     }
 
-    this.installing = true;
-    this.installMsg = "Installing dependencies... Please wait";
-    setShared("pixel-hq.music-setup", {
-      installing: true,
-      msg: this.installMsg,
-      targetOs,
-      startedAt: Date.now()
-    });
-    if (cx) cx.notify();
-
-    if (targetOs === "windows") {
-      try {
-        if (!this.depStatus?.has_player) {
-          this.installMsg = "Installing FFmpeg (audio engine)... Please wait";
-          if (cx) cx.notify();
-          await exec("winget", ["install", "Gyan.FFmpeg", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"], { timeout: 180000 }).catch(() => null);
-        }
-        if (!this.depStatus?.has_ytdlp) {
-          this.installMsg = "Installing yt-dlp via pip...";
-          if (cx) cx.notify();
-          let ytdlpOk = false;
-          const pyCandidates = ["python", "python3", "py"];
-          for (const py of pyCandidates) {
-            const r = await exec(py, ["-m", "pip", "install", "--upgrade", "yt-dlp"], { timeout: 45000 }).catch(() => null);
-            if (r?.code === 0) { ytdlpOk = true; break; }
-          }
-          if (!ytdlpOk) {
-            await exec("winget", ["install", "yt-dlp.yt-dlp", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"], { timeout: 90000 }).catch(() => null);
-          }
-        }
-        this.installMsg = "Installation completed! Verifying dependencies...";
-        await this.checkDeps(cx);
-      } catch {
-        this.installMsg = "Installation failed. Please use Open Terminal.";
-      }
-    } else if (targetOs === "macos") {
-      try {
-        if (!this.depStatus?.has_player) {
-          this.installMsg = "Installing ffmpeg via Homebrew...";
-          if (cx) cx.notify();
-          await exec("brew", ["install", "ffmpeg"], { timeout: 180000 }).catch(() => null);
-        }
-        if (!this.depStatus?.has_ytdlp) {
-          this.installMsg = "Installing yt-dlp via pip...";
-          if (cx) cx.notify();
-          const r = await exec("python3", ["-m", "pip", "install", "--upgrade", "yt-dlp"], { timeout: 45000 }).catch(() => null);
-          if (r?.code !== 0) {
-            await exec("brew", ["install", "yt-dlp"], { timeout: 90000 }).catch(() => null);
-          }
-        }
-        this.installMsg = "Installation completed! Verifying dependencies...";
-        await this.checkDeps(cx);
-      } catch {
-        this.installMsg = "Brew failed. Please use Open Terminal.";
-      }
-    } else if (targetOs === "linux") {
-      try {
-        if (!this.depStatus?.has_player) {
-          this.installMsg = "Installing ffmpeg...";
-          if (cx) cx.notify();
-          await exec("sh", ["-c", "which apt-get && sudo apt-get update && sudo apt-get install -y ffmpeg || sudo dnf install -y ffmpeg || sudo pacman -S --noconfirm ffmpeg"], { timeout: 180000 }).catch(() => null);
-        }
-        if (!this.depStatus?.has_ytdlp) {
-          this.installMsg = "Installing yt-dlp via pip...";
-          if (cx) cx.notify();
-          const r = await exec("python3", ["-m", "pip", "install", "--upgrade", "yt-dlp"], { timeout: 45000 }).catch(() => null);
-          if (r?.code !== 0) {
-            await exec("sh", ["-c", "sudo apt-get install -y yt-dlp || sudo dnf install -y yt-dlp || sudo pacman -S --noconfirm yt-dlp"], { timeout: 90000 }).catch(() => null);
-          }
-        }
-        this.installMsg = "Installation completed! Verifying dependencies...";
-        await this.checkDeps(cx);
-      } catch {
-        this.installMsg = "Install failed. Run in Terminal (sudo required).";
-      }
-    }
-
-    this.installing = false;
-    setShared("pixel-hq.music-setup", {
-      installing: false,
-      msg: this.installMsg
-    });
-    if (cx) cx.notify();
+    const packages = [];
+    if (targetOs === "macos" && !this.depStatus?.has_python) packages.push("python");
+    if (!this.depStatus?.has_player) packages.push("ffmpeg");
+    if (!this.depStatus?.has_ytdlp) packages.push("yt-dlp");
+    if (packages.length) await this.installDependencies(targetOs, packages, false, cx);
   }
 
   async play(url, presetTitle, cx) {
@@ -582,6 +831,7 @@ export default class CompanyMusic extends View {
     const cleanUrl = url.trim();
     this.busy = true;
     this.error = null;
+    this.searchError = null;
 
     const curMusic = shared("pixel-hq.music") || {};
     const safeTitle = presetTitle ? presetTitle.replace(/["\r\n\\|]/g, " ").trim() : null;
@@ -666,6 +916,80 @@ export default class CompanyMusic extends View {
     cx.notify();
   }
 
+  volumeLevel() {
+    return this.volumeTarget ?? shared(VOLUME_KEY) ?? this.depStatus?.volume ?? 100;
+  }
+
+  changeVolume(step, cx) {
+    const current = this.volumeLevel();
+    const target = Math.min(100, Math.max(0, current + step));
+    if (current === target) return;
+    this.volumeTarget = target;
+    this.volumeError = null;
+    cx.notify();
+    if (this.volumeBusy) return;
+    this.volumeBusy = true;
+    cx.spawn((cx) => this.flushVolume(cx));
+  }
+
+  async flushVolume(cx) {
+    try {
+      let sent;
+      do {
+        sent = this.volumeTarget;
+        const res = await runPlayer(["volume", String(sent)], 35000);
+        if (Number.isInteger(res?.volume)) setShared(VOLUME_KEY, res.volume);
+        if (!res || res.status === "error") {
+          this.volumeError = res?.error || "Could not change the volume.";
+          break;
+        }
+        if (res.playing) setShared("pixel-hq.music", res);
+      } while (this.volumeTarget !== sent);
+    } finally {
+      this.volumeBusy = false;
+      this.volumeTarget = null;
+      cx.notify();
+    }
+  }
+
+  renderVolume() {
+    const level = this.volumeLevel();
+    const button = (label, step, atLimit, title) =>
+      h_flex()
+        .id(step < 0 ? "btn-volume-down" : "btn-volume-up")
+        .relative()
+        .w(24)
+        .h(24)
+        .items_center()
+        .justify_center()
+        .children(box("#45475a", "#313244", "#11111b"))
+        .text_size(13)
+        .font_bold()
+        .text_color(atLimit ? "#6c7086" : "#cdd6f4")
+        .tooltip(title)
+        .when(!atLimit, (el) =>
+          el.cursor_pointer().hover((s) => s.text_color("#ffffff"))
+            .on_click((_e, cx) => this.changeVolume(step, cx))
+        )
+        .child(label);
+
+    return h_flex()
+      .flex_shrink_0()
+      .gap(4)
+      .items_center()
+      .child(div().text_size(8.5).font_bold().text_color("#a6adc8").child("VOL"))
+      .child(button("−", -VOLUME_STEP, level === 0, "Decrease volume"))
+      .child(
+        h_flex()
+          .gap(2)
+          .children(Array.from({ length: 10 }, (_, index) =>
+            div().w(5).h(10).bg(level > index * VOLUME_STEP ? "#89b4fa" : "#313244")
+          ))
+      )
+      .child(button("+", VOLUME_STEP, level === 100, "Increase volume"))
+      .child(div().w(30).text_size(9.5).font_bold().text_color("#cdd6f4").child(`${level}%`));
+  }
+
   async stop(cx) {
     if (this.actionBusy) return;
     this.actionBusy = true;
@@ -708,20 +1032,20 @@ export default class CompanyMusic extends View {
     const isMac = this.guideTab === "macos";
     const isLinux = this.guideTab === "linux";
 
-    const detectedPlatform = window()?.platform || (this.depStatus?.platform === "win32" ? "windows" : this.depStatus?.platform === "darwin" ? "macos" : "linux");
+    const detectedPlatform = this.platform();
     const isCurrentOsTab = this.guideTab === detectedPlatform;
 
     const primaryCmd = isWindows
       ? "winget install Gyan.FFmpeg"
       : isMac
-      ? "brew install ffmpeg"
+      ? "brew install python ffmpeg"
       : "sudo apt install ffmpeg";
 
     const pmLabel = isWindows ? "winget" : isMac ? "brew" : "apt";
 
-    const setup = shared("pixel-hq.music-setup");
-    const isInstalling = Boolean(this.installing || setup?.installing);
-    const installMsg = this.installMsg || setup?.msg;
+    const setup = shared(SETUP_KEY);
+    const isInstalling = Boolean(setup?.installing);
+    const installMsg = setup?.logPath ? setup.msg : this.installMsg || setup?.msg;
 
     const copyBtn = (cmd, label) => {
       const isCopied = this.copiedCmd === cmd;
@@ -919,8 +1243,8 @@ export default class CompanyMusic extends View {
                 v_flex()
                   .gap(4)
                   .child(div().font_bold().text_size(11.5).text_color("#cba6f7").child("1. Required: Audio Engine (Direct Streams & Radio)"))
-                  .child(div().text_size(10.5).text_color(t.muted).child("Install FFmpeg via Homebrew package manager:"))
-                  .child(cmdBox("brew install ffmpeg"))
+                  .child(div().text_size(10.5).text_color(t.muted).child("Install Python and FFmpeg with Homebrew:"))
+                  .child(cmdBox("brew install python ffmpeg"))
               )
               .child(
                 v_flex()
@@ -955,7 +1279,7 @@ export default class CompanyMusic extends View {
           .gap(8)
           .when(Boolean(installMsg), (el) =>
             el.child(
-              h_flex()
+              v_flex()
                 .w_full()
                 .px(10)
                 .py(6)
@@ -963,9 +1287,8 @@ export default class CompanyMusic extends View {
                 .border_1()
                 .border_color("#f9e2af44")
                 .gap(6)
-                .items_center()
-                .child(div().text_size(12).child("⏳"))
                 .child(div().text_size(10.5).font_medium().text_color("#f9e2af").truncate().child(installMsg))
+                .when(Boolean(setup?.logPath), (row) => row.child(this.renderInstallProgress(setup)))
             )
           )
           .child(
@@ -987,7 +1310,7 @@ export default class CompanyMusic extends View {
                           .text_color(isInstalling ? "#cdd6f4" : "#11111b")
                           .cursor_pointer()
                           .hover((s) => s.opacity(0.88))
-                          .on_click((_e, cx) => this.runAutoInstall(this.guideTab, cx))
+                          .on_click((_e, cx) => cx.spawn((cx) => this.runAutoInstall(this.guideTab, cx)))
                       )
                       .when(!isCurrentOsTab, (el) =>
                         el
@@ -1044,7 +1367,7 @@ export default class CompanyMusic extends View {
                       .font_semibold()
                       .text_color("#cdd6f4")
                       .hover((s) => s.bg("#45475a"))
-                      .on_click((_e, cx) => this.checkDeps(cx))
+                      .on_click((_e, cx) => cx.spawn((cx) => this.checkDeps(cx)))
                       .child("🔄 Re-check")
                   )
               )
@@ -1070,12 +1393,209 @@ export default class CompanyMusic extends View {
   );
   }
 
+  renderSearchResults(t, music) {
+    const isPlaying = Boolean(music.playing);
+    const results = Array.isArray(this.searchResults) ? this.searchResults : [];
+    const sourceLabel = this.searchSource === "soundcloud" ? "SOUNDCLOUD" : "YOUTUBE";
+    const headerText = this.searching
+      ? `SEARCHING ${sourceLabel}...`
+      : `SEARCH RESULTS (${results.length}) · ${sourceLabel}`;
+
+    return v_flex()
+      .flex_1()
+      .min_h(0)
+      .w_full()
+      .gap(4)
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .justify_between()
+          .child(
+            div()
+              .font_family(MONO)
+              .text_size(9.5)
+              .font_bold()
+              .text_color("#89b4fa")
+              .child(headerText)
+          )
+          .child(
+            div()
+              .id("btn-clear-search")
+              .cursor_pointer()
+              .px(5)
+              .py(1)
+              .bg("#313244")
+              .border_1()
+              .border_color("#45475a")
+              .text_size(9)
+              .font_family(MONO)
+              .font_bold()
+              .text_color("#a6adc8")
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => this.clearSearch(cx))
+              .child("× CLEAR")
+          )
+      )
+      .when(this.searching, (el) =>
+        el.child(
+          h_flex()
+            .w_full()
+            .p(12)
+            .bg("#11111b")
+            .border_1()
+            .border_color("#313244")
+            .items_center()
+            .gap(8)
+            .child(div().text_size(11).child("⏳"))
+            .child(div().text_size(10.5).text_color("#cdd6f4").child(`Searching ${sourceLabel}...`))
+        )
+      )
+      .when(!this.searching && results.length === 0, (el) =>
+        el.child(
+          h_flex()
+            .w_full()
+            .p(12)
+            .bg("#11111b")
+            .border_1()
+            .border_color("#313244")
+            .items_center()
+            .child(
+              div()
+                .text_size(10.5)
+                .text_color(t.dim)
+                .child("No songs found. Try another keyword or switch YT / SC.")
+            )
+        )
+      )
+      .when(!this.searching && results.length > 0, (el) =>
+        el.child(
+          v_flex()
+            .id("search-results-list")
+            .flex_1()
+            .min_h(0)
+            .min_w(0)
+            .w_full()
+            .gap(4)
+            .overflow_y_scrollbar()
+            .children(
+              results.map((item, idx) => {
+                const active = music.url === item.url;
+                const selected = this.selectedSearchIdx === idx;
+                const isSc = item.source === "soundcloud";
+                const badgeText = isSc ? "SC" : "YT";
+                const badgeColor = isSc ? "#fab387" : "#f38ba8";
+                const subtitle = item.uploader || (isSc ? "SoundCloud" : "YouTube");
+                const durText = item.isLive ? "LIVE" : item.duration > 0 ? formatTime(item.duration) : "";
+
+                return h_flex()
+                  .id(`search-row-${idx}-${item.id}`)
+                  .w_full()
+                  .h(38)
+                  .px(8)
+                  .gap(7)
+                  .items_center()
+                  .justify_between()
+                  .bg(active ? "#313244" : selected ? "#26283a" : "#11111b")
+                  .border_1()
+                  .border_color(active ? "#89b4fa" : selected ? "#cba6f7" : "#313244")
+                  .cursor_pointer()
+                  .hover((s) => s.border_color("#89b4fa"))
+                  .on_click((_e, cx) => {
+                    this.selectedSearchIdx = idx;
+                    this.play(item.url, item.title, cx);
+                  })
+                  .child(
+                    h_flex()
+                      .gap(6)
+                      .items_center()
+                      .min_w(0)
+                      .flex_1()
+                      .child(
+                        div()
+                          .px(4)
+                          .py(0.5)
+                          .flex_shrink_0()
+                          .bg(`${badgeColor}22`)
+                          .border_1()
+                          .border_color(`${badgeColor}55`)
+                          .text_size(8)
+                          .font_family(MONO)
+                          .font_bold()
+                          .text_color(badgeColor)
+                          .child(badgeText)
+                      )
+                      .child(
+                        v_flex()
+                          .gap(1)
+                          .min_w(0)
+                          .flex_1()
+                          .child(
+                            div()
+                              .font_bold()
+                              .text_size(10.5)
+                              .text_color(active ? "#89b4fa" : selected ? "#ffffff" : t.foreground)
+                              .truncate()
+                              .child(item.title)
+                          )
+                          .child(
+                            div()
+                              .text_size(8.5)
+                              .font_family(MONO)
+                              .text_color(t.dim)
+                              .truncate()
+                              .child(subtitle)
+                          )
+                      )
+                  )
+                  .child(
+                    h_flex()
+                      .gap(6)
+                      .items_center()
+                      .flex_shrink_0()
+                      .when(Boolean(durText), (right) =>
+                        right.child(
+                          div()
+                            .px(4)
+                            .py(0.5)
+                            .bg(item.isLive ? "#f38ba822" : "#181825")
+                            .border_1()
+                            .border_color(item.isLive ? "#f38ba855" : "#313244")
+                            .text_size(8)
+                            .font_family(MONO)
+                            .font_bold()
+                            .text_color(item.isLive ? "#f38ba8" : t.dim)
+                            .child(durText)
+                        )
+                      )
+                      .child(
+                        div()
+                          .px(5)
+                          .py(1)
+                          .bg(active && isPlaying ? "#a6e3a122" : "#181825")
+                          .border_1()
+                          .border_color(active && isPlaying ? "#a6e3a1" : "#313244")
+                          .text_size(8.5)
+                          .font_family(MONO)
+                          .font_bold()
+                          .text_color(active && isPlaying ? "#a6e3a1" : "#cdd6f4")
+                          .child(active && isPlaying ? "● PLAYING" : "▶ PLAY")
+                      )
+                  );
+              })
+            )
+        )
+      );
+  }
+
   render() {
     const t = theme();
     if (this.showGuide && (!this.depStatus || !this.depStatus.has_player)) {
       return this.renderSetupGuide(t);
     }
 
+    const setup = shared(SETUP_KEY);
+    const installMsg = setup?.logPath ? setup.msg : this.installMsg || setup?.msg;
     const music = shared("pixel-hq.music") ?? { playing: false, status: "idle", title: "", url: "" };
     const isPlaying = Boolean(music.playing);
     const isBuffering = music.status === "buffering" || this.busy;
@@ -1095,11 +1615,22 @@ export default class CompanyMusic extends View {
 
     const missingPlayer = Boolean(this.depStatus && !this.depStatus.has_player);
     const missingYtDlp = Boolean(this.depStatus && !this.depStatus.has_ytdlp);
-    const rawError = this.error || music.error;
+    const rawError = this.error || this.searchError || music.error;
     const isStalePlayerError = Boolean(this.depStatus?.has_player && rawError && rawError.includes("Neither ffplay nor mpv"));
     const isStaleYtDlpError = Boolean(this.depStatus?.has_ytdlp && rawError && rawError.includes("yt-dlp"));
-    const activeError = (isStalePlayerError || isStaleYtDlpError) ? null : rawError;
+    const activeError = this.volumeError || ((isStalePlayerError || isStaleYtDlpError) ? null : rawError);
     const isMusicHidden = isMusicBoxHidden();
+    const inputVal = this.urlInput?.value?.()?.trim() || "";
+    const isUrlInput = Boolean(normalizePlayableUrl(inputVal));
+    const showSearchPanel = this.searching || this.searchResults !== null;
+    const actionLabel = this.searching
+      ? "SEARCHING..."
+      : this.busy
+      ? "STARTING..."
+      : isUrlInput || !inputVal
+      ? "▶ PLAY"
+      : "🔍 SEARCH";
+    const actionDisabled = this.searching || this.busy;
 
     return v_flex()
       .track_focus(this.handle)
@@ -1107,6 +1638,22 @@ export default class CompanyMusic extends View {
         if (e.key === "escape") {
           closeOverlay(props()?.overlay);
           cx.stop_propagation();
+          return;
+        }
+        const list = this.searchResults;
+        if (Array.isArray(list) && list.length > 0) {
+          if (e.key === "down" || e.key === "arrow_down") {
+            this.selectedSearchIdx = (this.selectedSearchIdx + 1) % list.length;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+          }
+          if (e.key === "up" || e.key === "arrow_up") {
+            this.selectedSearchIdx = this.selectedSearchIdx <= 0 ? list.length - 1 : this.selectedSearchIdx - 1;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+          }
         }
       })
       .size_full()
@@ -1126,6 +1673,7 @@ export default class CompanyMusic extends View {
         v_flex()
           .relative()
           .size_full()
+          .min_h(0)
           .p(12)
           .gap(8)
           .font_family(MONO)
@@ -1263,6 +1811,7 @@ export default class CompanyMusic extends View {
               .child(
                 div()
                   .flex_1()
+                  .min_w(0)
                   .h(28)
                   .px(7)
                   .flex()
@@ -1274,22 +1823,54 @@ export default class CompanyMusic extends View {
               )
               .child(
                 h_flex()
+                  .gap(2)
+                  .items_center()
+                  .flex_shrink_0()
+                  .children(
+                    ["youtube", "soundcloud"].map((src) => {
+                      const active = this.searchSource === src;
+                      const label = src === "youtube" ? "YT" : "SC";
+                      const accent = src === "youtube" ? "#f38ba8" : "#fab387";
+                      return h_flex()
+                        .id(`btn-source-${src}`)
+                        .h(28)
+                        .px(7)
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .bg(active ? `${accent}22` : "#11111b")
+                        .border_1()
+                        .border_color(active ? accent : "#313244")
+                        .text_size(9.5)
+                        .font_family(MONO)
+                        .font_bold()
+                        .text_color(active ? accent : "#6c7086")
+                        .hover((s) => s.text_color("#cdd6f4").border_color(accent))
+                        .tooltip(src === "youtube" ? "YouTube" : "SoundCloud")
+                        .on_click((_e, cx) => this.setSearchSource(src, cx))
+                        .child(label);
+                    })
+                  )
+              )
+              .child(
+                h_flex()
                   .id("btn-play-custom")
                   .relative()
                   .h(28)
                   .px(10)
+                  .flex_shrink_0()
                   .items_center()
                   .cursor_pointer()
-                  .children(box(this.busy ? "#45475a" : "#89b4fa", this.busy ? "#313244" : "#89b4fa", "#11111b"))
+                  .children(box(actionDisabled ? "#45475a" : "#89b4fa", actionDisabled ? "#313244" : "#89b4fa", "#11111b"))
                   .hover((s) => s.opacity(0.88))
-                  .on_click((_e, cx) => this.play(this.urlInput.value(), null, cx))
+                  .on_click((_e, cx) => this.submitInput(cx))
                   .child(
                     div()
                       .font_bold()
                       .font_family(MONO)
                       .text_size(10)
-                      .text_color(this.busy ? "#cdd6f4" : "#11111b")
-                      .child(this.busy ? "STARTING..." : "▶ PLAY"),
+                      .text_color(actionDisabled ? "#cdd6f4" : "#11111b")
+                      .child(actionLabel),
                   ),
               )
               .child(
@@ -1345,7 +1926,7 @@ export default class CompanyMusic extends View {
                 .gap(6)
                 .items_center()
                 .child(div().text_size(10).child(this.installing ? "⏳" : "⚠️"))
-                .child(div().font_bold().text_size(10.5).text_color(this.installing ? "#f9e2af" : "#f38ba8").child(this.installing ? "INSTALLING AUDIO EXTRACTOR..." : "AUDIO PLAYER ERROR"))
+                .child(div().font_bold().text_size(10.5).text_color(this.installing ? "#f9e2af" : "#f38ba8").child(this.installing ? "INSTALLING AUDIO EXTRACTOR..." : this.searchError && !this.error && !music.error ? "SEARCH NOTICE" : "AUDIO PLAYER ERROR"))
                 .child(div().flex_1())
                 .when(Boolean((activeError && activeError.includes("yt-dlp")) || this.installing), (headEl) =>
                   headEl.child(
@@ -1374,7 +1955,7 @@ export default class CompanyMusic extends View {
                           .font_bold()
                           .text_color("#89b4fa")
                           .hover((s) => s.bg("#89b4fa44"))
-                          .on_click((_e, cx) => this.installYtDlpOnly(cx))
+                          .on_click((_e, cx) => cx.spawn((cx) => this.installYtDlpOnly(cx)))
                           .child("⚡ INSTALL YT-DLP")
                       )
                   )
@@ -1402,10 +1983,11 @@ export default class CompanyMusic extends View {
             )
             .when(this.installing, (bodyEl) =>
               bodyEl.child(
-                h_flex()
-                  .gap(6)
-                  .items_center()
-                  .child(div().text_size(10).text_color("#f9e2af").child(this.installMsg || "Installing yt-dlp via pip (~3s)... Please wait"))
+                v_flex()
+                  .w_full()
+                  .gap(3)
+                  .child(div().text_size(10).text_color("#f9e2af").child(installMsg || "Installing yt-dlp..."))
+                  .when(Boolean(setup?.logPath), (row) => row.child(this.renderInstallProgress(setup)))
               )
             )
             .when(!this.installing, (bodyEl) =>
@@ -1696,10 +2278,13 @@ export default class CompanyMusic extends View {
                       .text_color(this.mode && this.mode !== "order" ? "#89b4fa" : "#cdd6f4")),
                 ),
               )
+              .child(div().flex_1())
+              .child(this.renderVolume())
           )
       )
-      .when((this.queue?.items?.length ?? 0) > 1, (el) => el.child(this.queueList(t)))
-      .when(Boolean(this.history && this.history.length > 0), (el) =>
+      .when(showSearchPanel, (el) => el.child(this.renderSearchResults(t, music)))
+      .when(!showSearchPanel && (this.queue?.items?.length ?? 0) > 1, (el) => el.child(this.queueList(t)))
+      .when(!showSearchPanel && Boolean(this.history && this.history.length > 0), (el) =>
         el.child(
           v_flex()
             .gap(4)

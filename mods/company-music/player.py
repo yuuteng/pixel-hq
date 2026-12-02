@@ -1,12 +1,21 @@
+import errno
+import gzip
 import os
+import re
 import sys
 import json
 import re
 import time
 import shutil
 import signal
+import socket
+import ssl
+import urllib.error
 import urllib.parse
+import urllib.request
 import subprocess
+import tempfile
+from contextlib import contextmanager
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -35,7 +44,7 @@ def run_cmd(*args, **kwargs):
 def popen_cmd(*args, **kwargs):
     return subprocess.Popen(*args, **get_subprocess_kwargs(**kwargs))
 
-CACHE_DIR = os.environ.get("PIXEL_HQ_CACHE_DIR") or ("/mnt/c/Users/ADMIN/.cache/pixel-hq/music" if (sys.platform != "win32" and os.path.isdir("/mnt/c/Users/ADMIN")) else os.path.expanduser("~/.cache/pixel-hq/music"))
+CACHE_DIR = os.environ.get("PIXEL_HQ_CACHE_DIR") or os.path.expanduser("~/.cache/pixel-hq/music")
 STATE_FILE = os.path.join(CACHE_DIR, "state.json")
 QUEUE_FILE = os.path.join(CACHE_DIR, "queue.json")
 PREFETCH_PID_FILE = os.path.join(CACHE_DIR, "prefetch.pid")
@@ -44,6 +53,7 @@ POSITION_FILE = os.path.join(CACHE_DIR, "position.log")
 MODE_FILE = os.path.join(CACHE_DIR, "mode.json")
 MODES = ("order", "loop", "one", "shuffle")
 COOKIES_FILE = os.path.join(CACHE_DIR, "cookies.txt")
+SC_CLIENT_ID_FILE = os.path.join(CACHE_DIR, "sc_client_id.txt")
 LOG_FILE = os.path.join(CACHE_DIR, "player.log")
 
 def log_debug(msg):
@@ -56,7 +66,7 @@ def log_debug(msg):
         pass
 
 def set_cache_dir(new_dir):
-    global CACHE_DIR, STATE_FILE, QUEUE_FILE, PREFETCH_PID_FILE, HISTORY_FILE, POSITION_FILE, MODE_FILE, COOKIES_FILE, LOG_FILE
+    global CACHE_DIR, STATE_FILE, QUEUE_FILE, PREFETCH_PID_FILE, HISTORY_FILE, POSITION_FILE, MODE_FILE, COOKIES_FILE, SC_CLIENT_ID_FILE, LOG_FILE
     CACHE_DIR = new_dir
     STATE_FILE = os.path.join(CACHE_DIR, "state.json")
     QUEUE_FILE = os.path.join(CACHE_DIR, "queue.json")
@@ -65,10 +75,122 @@ def set_cache_dir(new_dir):
     POSITION_FILE = os.path.join(CACHE_DIR, "position.log")
     MODE_FILE = os.path.join(CACHE_DIR, "mode.json")
     COOKIES_FILE = os.path.join(CACHE_DIR, "cookies.txt")
+    SC_CLIENT_ID_FILE = os.path.join(CACHE_DIR, "sc_client_id.txt")
     LOG_FILE = os.path.join(CACHE_DIR, "player.log")
 
-def spawn_player_process(player_bin, stream_url, ua, start_seconds=0, page_url=None):
+DEFAULT_VOLUME = 100
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+def read_volume():
+    try:
+        with open(os.path.join(CACHE_DIR, "volume.json"), encoding="utf-8") as file:
+            volume = json.load(file)
+        if type(volume) is int and 0 <= volume <= 100:
+            return volume
+    except (OSError, ValueError):
+        pass
+    return DEFAULT_VOLUME
+
+def write_volume(volume):
+    ensure_cache_dir()
+    file = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=CACHE_DIR, delete=False)
+    try:
+        with file:
+            json.dump(volume, file)
+        os.replace(file.name, os.path.join(CACHE_DIR, "volume.json"))
+    except OSError:
+        os.unlink(file.name)
+        raise
+
+@contextmanager
+def playback_lock(blocking):
+    ensure_cache_dir()
+    with open(os.path.join(CACHE_DIR, "playback.lock"), "a+b") as file:
+        if sys.platform == "win32":
+            import msvcrt
+            while True:
+                try:
+                    msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as error:
+                    if error.errno != errno.EACCES:
+                        raise
+                    if not blocking:
+                        yield False
+                        return
+                    time.sleep(0.05)
+        else:
+            import fcntl
+            flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+            try:
+                fcntl.flock(file, flags)
+            except BlockingIOError:
+                yield False
+                return
+        yield True
+
+def ffplay_volume_port(player_bin):
+    try:
+        result = run_cmd([player_bin, "-filters"], capture_output=True, encoding="utf-8", errors="replace", timeout=2)
+        filter_rows = (line.split() for line in result.stdout.splitlines())
+        filters = {columns[1] for columns in filter_rows if len(columns) >= 2}
+        if result.returncode or not {"azmq", "asetnsamples"} <= filters:
+            return None
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            return listener.getsockname()[1]
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+def read_zmtp_frame(reader):
+    header = reader.read(2)
+    if len(header) != 2 or header[0] & 2:
+        raise ValueError("Expected a short ZMTP frame")
+    body = reader.read(header[1])
+    if len(body) != header[1]:
+        raise ValueError("Incomplete ZMTP frame")
+    return header[0], body
+
+def set_ffplay_volume(port, volume):
+    if type(port) is not int or not 1 <= port <= 65535:
+        return False
+    signature = b"\xff" + bytes(7) + b"\x01\x7f"
+    greeting = signature + b"\x03\x00" + b"NULL".ljust(20, b"\0") + bytes(32)
+    ready = b"\x05READY\x0bSocket-Type\x00\x00\x00\x03REQ"
+    command = f"volume@musicbox volume {volume / 100:.2f}".encode("ascii")
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.4) as connection, connection.makefile("rb") as reader:
+            connection.sendall(greeting + bytes((4, len(ready))) + ready)
+            peer_greeting = reader.read(64)
+            if peer_greeting[10:11] != b"\x03" or peer_greeting[12:32] != greeting[12:32]:
+                return False
+            flags, peer_ready = read_zmtp_frame(reader)
+            if flags != 4 or not peer_ready.startswith(b"\x05READY"):
+                return False
+            connection.sendall(bytes((1, 0, 0, len(command))) + command)
+            if read_zmtp_frame(reader) != (1, b""):
+                return False
+            flags, reply = read_zmtp_frame(reader)
+            return flags == 0 and reply.startswith(b"0 ")
+    except (OSError, ValueError):
+        return False
+
+def player_process_state(proc, stream_url, volume):
+    state = {
+        "pid": proc.pid,
+        "streamUrl": stream_url,
+        "volume": volume,
+        "volumePort": getattr(proc, "volume_port", None),
+    }
+    if sys.platform == "darwin":
+        state["processStarted"] = mac_player_start(proc.pid)
+    return state
+
+def spawn_player_process(player_bin, stream_url, ua, start_seconds=0, volume=None, page_url=None):
+    if volume is None:
+        volume = read_volume()
     is_ffplay = "ffplay" in os.path.basename(player_bin).lower()
+    volume_port = ffplay_volume_port(player_bin) if is_ffplay else None
     # Bilibili's CDN refuses audio requests without a bilibili Referer.
     bilibili = is_bilibili_url(page_url) or is_bilibili_url(stream_url)
     if is_ffplay:
@@ -76,6 +198,7 @@ def spawn_player_process(player_bin, stream_url, ua, start_seconds=0, page_url=N
             player_bin,
             "-nodisp",
             "-autoexit",
+            "-volume", "100" if volume_port else str(volume),
             "-loglevel", "quiet",
             "-stats",
             "-reconnect", "1",
@@ -86,11 +209,15 @@ def spawn_player_process(player_bin, stream_url, ua, start_seconds=0, page_url=N
         ]
         if bilibili:
             args.extend(["-headers", "Referer: https://www.bilibili.com/\r\n"])
+        if volume_port:
+            endpoint = rf"tcp\\://127.0.0.1\\:{volume_port}"
+            audio_filter = f"asetnsamples=n=256:p=0,azmq=b={endpoint},volume@musicbox={volume / 100:.2f}"
+            args.extend(["-af", audio_filter])
         if start_seconds > 0:
             args.extend(["-ss", f"{float(start_seconds):.2f}"])
         args.append(stream_url)
     else:
-        args = [player_bin, "--no-video", "--really-quiet", f"--user-agent={ua}"]
+        args = [player_bin, "--no-video", "--really-quiet", f"--user-agent={ua}", f"--volume={volume}"]
         if bilibili:
             args.append("--referrer=https://www.bilibili.com/")
         if start_seconds > 0:
@@ -109,6 +236,7 @@ def spawn_player_process(player_bin, stream_url, ua, start_seconds=0, page_url=N
             env=env,
             start_new_session=True if sys.platform != "win32" else False
         )
+        proc.volume_port = volume_port
         return proc, None
     except Exception as e:
         return None, str(e)
@@ -170,19 +298,6 @@ def is_valid_player_proc(pid):
         except (FileNotFoundError, ProcessLookupError, PermissionError):
             return False
         return False
-    elif sys.platform == "darwin":
-        try:
-            os.kill(pid, 0)
-        except OSError:
-            return False
-        try:
-            r = run_cmd(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=3)
-            if r.returncode == 0 and r.stdout.strip():
-                out = r.stdout.lower()
-                return "ffplay" in out or "mpv" in out
-        except Exception:
-            pass
-        return True
     elif sys.platform == "win32":
         try:
             import ctypes
@@ -353,9 +468,49 @@ def resume_process(pid):
         except OSError:
             return False
 
-def stop_process(pid, is_paused=False):
-    if not is_valid_player_proc(pid):
+def mac_player_start(pid, legacy_url=None):
+    try:
+        if os.getpgid(pid) != pid:
+            return None
+        result = run_cmd(
+            ["/bin/ps", "-ww", "-p", str(pid), "-o", "ucomm=", "-o", "lstart=", "-o", "args="],
+            capture_output=True, text=True, timeout=3, env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    fields = result.stdout.split(maxsplit=6)
+    if result.returncode != 0 or len(fields) != 7:
+        return None
+    name, *started, command = fields
+    if name not in ("ffplay", "mpv"):
+        return None
+    if legacy_url:
+        command = command.rstrip()
+        executable, _, args = command.partition(" -")
+        if os.path.basename(executable) != name or not command.endswith(" " + legacy_url):
+            return None
+        if name == "ffplay":
+            if not args.startswith("nodisp -autoexit -volume ") or f" -user_agent {USER_AGENT} " not in args:
+                return None
+        elif not args.startswith(f"-no-video --really-quiet --user-agent={USER_AGENT} --volume="):
+            return None
+    return " ".join(started)
+
+def is_current_player(state):
+    pid = state.get("pid")
+    if not pid or not state.get("url"):
+        return False
+    if sys.platform != "darwin":
+        return is_valid_player_proc(pid)
+    expected = state.get("processStarted")
+    if expected:
+        return mac_player_start(pid) == expected
+    return mac_player_start(pid, state.get("streamUrl") or state["url"]) is not None
+
+def stop_process(state, is_paused=False):
+    if not is_current_player(state):
         return
+    pid = state["pid"]
     if is_paused:
         resume_process(pid)
     if sys.platform != "win32":
@@ -365,74 +520,28 @@ def stop_process(pid, is_paused=False):
             return
         deadline = time.time() + 1.2
         while time.time() < deadline:
-            if not is_valid_player_proc(pid):
+            if not is_current_player(state):
                 return
             time.sleep(0.08)
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
+        if is_current_player(state):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
     else:
         try:
             run_cmd(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=3)
         except Exception:
             pass
 
-def find_running_player_pid():
-    if sys.platform == "win32":
-        try:
-            r = run_cmd(["tasklist", "/FI", "IMAGENAME eq ffplay.exe", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=2)
-            for line in r.stdout.splitlines():
-                parts = [p.strip(' "') for p in line.split(",") if p.strip()]
-                if len(parts) >= 2 and parts[0].lower() == "ffplay.exe":
-                    try:
-                        return int(parts[1])
-                    except ValueError:
-                        pass
-        except Exception:
-            pass
-    elif sys.platform.startswith("linux") or sys.platform == "darwin":
-        try:
-            r = run_cmd(["pgrep", "-f", "ffplay"], capture_output=True, text=True, timeout=2)
-            pids = [int(p) for p in r.stdout.splitlines() if p.strip().isdigit() and int(p) != os.getpid()]
-            if pids:
-                return pids[0]
-        except Exception:
-            pass
-        try:
-            r = run_cmd(["pgrep", "-f", "mpv"], capture_output=True, text=True, timeout=2)
-            pids = [int(p) for p in r.stdout.splitlines() if p.strip().isdigit() and int(p) != os.getpid()]
-            if pids:
-                return pids[0]
-        except Exception:
-            pass
-    return None
-
-def stop_all_players(keep_queue=False):
+def stop_current_player(keep_queue=False):
     kill_prefetch_worker()
     current = read_state()
-    pid = current.get("pid") if current else None
-    is_paused = current.get("status") == "paused" if current else False
+    if current:
+        stop_process(current, current.get("status") == "paused")
     if not keep_queue:
         clear_queue()
         clear_state()
-    if pid:
-        stop_process(pid, is_paused)
-    orphan = find_running_player_pid()
-    if orphan and orphan != pid:
-        stop_process(orphan)
-    if sys.platform == "win32":
-        try:
-            run_cmd(["taskkill", "/F", "/IM", "ffplay.exe"], capture_output=True, timeout=2)
-            run_cmd(["taskkill", "/F", "/IM", "mpv.exe"], capture_output=True, timeout=2)
-        except Exception:
-            pass
-    elif sys.platform == "darwin" or sys.platform.startswith("linux"):
-        try:
-            run_cmd(["pkill", "-x", "ffplay"], capture_output=True, timeout=2)
-            run_cmd(["pkill", "-x", "mpv"], capture_output=True, timeout=2)
-        except Exception:
-            pass
 
 def find_player_bin():
     for name in ("ffplay", "mpv"):
@@ -855,6 +964,8 @@ def cmd_play_queue_index(index, start_seconds=0):
     if not queue or not queue.get("items") or index < 0 or index >= len(queue["items"]):
         return {"status": "error", "error": "Invalid queue index", "playing": False}
 
+    stop_current_player(keep_queue=True)
+
     item = queue["items"][index]
     queue["current_index"] = index
     write_queue(queue)
@@ -864,26 +975,6 @@ def cmd_play_queue_index(index, start_seconds=0):
     url = item.get("url")
     duration = item.get("duration", 0)
     now = int(time.time())
-
-    write_state({
-        "pid": None,
-        "startTime": now,
-        "elapsed": start_seconds,
-        "duration": duration,
-        "currentElapsed": start_seconds,
-        "url": url,
-        "title": f"[{index + 1}/{len(queue['items'])}] {title}",
-        "status": "buffering",
-        "playing": False,
-        "source": "youtube",
-        "playlist": {
-            "index": index + 1,
-            "total": len(queue["items"])
-        },
-        "history": read_history()
-    })
-
-    stop_all_players(keep_queue=True)
 
     write_state({
         "pid": None,
@@ -926,15 +1017,15 @@ def cmd_play_queue_index(index, start_seconds=0):
         clear_state()
         return {"status": "error", "error": "Neither ffplay nor mpv found. Install ffmpeg or mpv to enable playback.", "playing": False}
 
-    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    proc, err = spawn_player_process(player_bin, stream_url, ua, start_seconds=start_seconds, page_url=url)
+    volume = read_volume()
+    proc, err = spawn_player_process(player_bin, stream_url, USER_AGENT, start_seconds=start_seconds, volume=volume, page_url=url)
     if err or not proc:
         clear_state()
         return {"status": "error", "error": f"Failed to start player process: {err}", "playing": False}
 
     display_title = f"[{index + 1}/{len(queue['items'])}] {title}"
     state = {
-        "pid": proc.pid,
+        **player_process_state(proc, stream_url, volume),
         "startTime": int(time.time()),
         "elapsed": start_seconds,
         "duration": duration,
@@ -1087,7 +1178,7 @@ def cmd_seek(seconds):
         return {"status": "error", "error": "Nothing is playing", "playing": False}
     dur = float(cur.get("duration") or 0)
     pos = max(0.0, min(float(seconds), dur - 1 if dur > 1 else float(seconds)))
-    stream = cur.get("stream_url")
+    stream = cur.get("stream_url") or cur.get("streamUrl")
     if not stream or int(time.time()) - int(cur.get("streamAt") or 0) > 5400:
         if is_extractor_url(cur["url"]):
             _t, stream, _d, err = extract_stream_info(cur["url"])
@@ -1100,12 +1191,12 @@ def cmd_seek(seconds):
     if not player_bin:
         return {"status": "error", "error": "Neither ffplay nor mpv found. Install ffmpeg or mpv to enable playback.", "playing": False}
     if cur.get("pid"):
-        stop_process(cur["pid"])
-    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    proc, err = spawn_player_process(player_bin, stream, ua, start_seconds=pos, page_url=cur["url"])
+        stop_process(cur)
+    volume = read_volume()
+    proc, err = spawn_player_process(player_bin, stream, USER_AGENT, start_seconds=pos, volume=volume, page_url=cur["url"])
     if err or not proc:
         return {"status": "error", "error": f"Failed to start player process: {err}", "playing": False}
-    cur.update({"pid": proc.pid, "startTime": int(time.time()), "elapsed": int(pos), "currentElapsed": int(pos),
+    cur.update({**player_process_state(proc, stream, volume), "startTime": int(time.time()), "elapsed": int(pos), "currentElapsed": int(pos),
                 "status": "playing", "playing": True, "stream_url": stream})
     cur.pop("pausedAt", None)
     cur.pop("position", None)
@@ -1330,7 +1421,7 @@ def cmd_play(url, preset_title=None):
 
     if is_playlist_url(res):
         add_history(res, preset_title or "YouTube Playlist", "playlist")
-        stop_all_players(keep_queue=False)
+        stop_current_player(keep_queue=False)
         write_state({
             "pid": None,
             "startTime": int(time.time()),
@@ -1384,8 +1475,8 @@ def cmd_play(url, preset_title=None):
             clear_state()
             return {"status": "error", "error": "Neither ffplay nor mpv found. Install ffmpeg or mpv to enable playback.", "playing": False, "history": read_history()}
 
-        ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        proc, err = spawn_player_process(player_bin, ext_stream, ua, page_url=first_url)
+        volume = read_volume()
+        proc, err = spawn_player_process(player_bin, ext_stream, USER_AGENT, volume=volume, page_url=first_url)
         if err or not proc:
             clear_state()
             return {"status": "error", "error": f"Failed to start player process: {err}", "playing": False, "history": read_history()}
@@ -1408,7 +1499,7 @@ def cmd_play(url, preset_title=None):
         display_title = ext_title or (init_items[0]["title"] if init_items else "YouTube Track")
         total_count = len(init_items) if init_items else 1
         state = {
-            "pid": proc.pid,
+            **player_process_state(proc, ext_stream, volume),
             "startTime": int(time.time()),
             "elapsed": 0,
             "duration": ext_dur or (init_items[0]["duration"] if init_items else 0),
@@ -1436,7 +1527,7 @@ def cmd_play(url, preset_title=None):
     init_title = preset_title or (derive_direct_title(res) if item_type == "direct" else "YouTube Track")
     add_history(res, init_title, item_type)
 
-    stop_all_players(keep_queue=False)
+    stop_current_player(keep_queue=False)
 
     write_state({
         "pid": None,
@@ -1476,14 +1567,14 @@ def cmd_play(url, preset_title=None):
             title = derive_direct_title(res)
             update_history_title(res, title)
 
-    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    proc, err = spawn_player_process(player_bin, stream_url, ua, page_url=res)
+    volume = read_volume()
+    proc, err = spawn_player_process(player_bin, stream_url, USER_AGENT, volume=volume, page_url=res)
     if err or not proc:
         clear_state()
         return {"status": "error", "error": f"Failed to start player process: {err}", "playing": False, "history": read_history()}
 
     state = {
-        "pid": proc.pid,
+        **player_process_state(proc, stream_url, volume),
         "startTime": int(time.time()),
         "elapsed": 0,
         "duration": duration,
@@ -1501,17 +1592,59 @@ def cmd_play(url, preset_title=None):
     launch_lyrics(res)
     return state
 
+def restart_at_volume(current, volume):
+    pos = read_position()
+    if pos is None:
+        now = int(time.time())
+        pos = current.get("elapsed", 0) + max(0, now - current.get("startTime", now))
+    res = cmd_seek(pos)
+    if res.get("status") == "error":
+        return None, res.get("error") or "Could not change the player volume."
+    return res, None
+
+def cmd_volume(raw_volume):
+    try:
+        volume = int(raw_volume)
+    except (TypeError, ValueError):
+        return {"status": "error", "error": "Volume must be an integer from 0 to 100."}
+    if not 0 <= volume <= 100:
+        return {"status": "error", "error": "Volume must be an integer from 0 to 100."}
+
+    old_volume = read_volume()
+    if old_volume == volume:
+        return {"status": "ok", "volume": volume}
+    try:
+        write_volume(volume)
+    except OSError:
+        return {"status": "error", "error": "Could not save the volume setting."}
+
+    current = read_state()
+    if current and current.get("status") == "playing" and is_current_player(current):
+        if set_ffplay_volume(current.get("volumePort"), volume):
+            current["volume"] = volume
+            write_state(current)
+            return current
+        updated, error = restart_at_volume(current, volume)
+        if error:
+            try:
+                write_volume(old_volume)
+            except OSError:
+                return {"status": "error", "volume": volume, "error": f"{error} Saved for the next stream."}
+            return {"status": "error", "error": error}
+        return updated
+    return {"status": "ok", "volume": volume}
+
 def cmd_pause():
     """Ends the player at its real position: a frozen (SIGSTOP) ffplay keeps looping its last audio buffer on macOS."""
     current = read_state()
     if not current or not current.get("pid"):
         return {"status": "idle", "playing": False, "title": "", "url": "", "elapsed": 0, "duration": 0, "currentElapsed": 0, "history": read_history()}
-    if not is_valid_player_proc(current["pid"]):
+    if not is_current_player(current):
         clear_state()
         return {"status": "idle", "playing": False, "title": "", "url": "", "elapsed": 0, "duration": 0, "currentElapsed": 0, "history": read_history()}
     pos = read_position()
     kill_prefetch_worker()
-    stop_process(current["pid"])
+    stop_process(current)
     if pos is None:
         pos = float(current.get("elapsed", 0) + max(0, int(time.time()) - current.get("startTime", int(time.time()))))
     current.pop("position", None)
@@ -1537,11 +1670,11 @@ def cmd_resume():
     return res
 
 def cmd_clear_queue():
-    stop_all_players(keep_queue=False)
+    stop_current_player(keep_queue=False)
     return {"status": "idle", "playing": False, "title": "", "url": "", "source": "direct", "elapsed": 0, "duration": 0, "currentElapsed": 0, "history": read_history()}
 
 def cmd_stop():
-    stop_all_players(keep_queue=True)
+    stop_current_player(keep_queue=True)
     clear_state()
     return {"status": "idle", "playing": False, "title": "", "url": "", "source": "direct", "elapsed": 0, "duration": 0, "currentElapsed": 0, "history": read_history()}
 
@@ -1568,23 +1701,6 @@ def default_output_device():
 def cmd_status():
     current = read_state()
     if not current:
-        orphan_pid = find_running_player_pid()
-        if orphan_pid:
-            state = {
-                "pid": orphan_pid,
-                "startTime": int(time.time()),
-                "elapsed": 0,
-                "duration": 0,
-                "currentElapsed": 0,
-                "url": "",
-                "title": "Audio Stream",
-                "status": "playing",
-                "playing": True,
-                "source": "direct",
-                "history": read_history()
-            }
-            write_state(state)
-            return state
         return {"status": "idle", "playing": False, "title": "", "url": "", "source": "direct", "elapsed": 0, "duration": 0, "currentElapsed": 0, "history": read_history()}
 
     status = current.get("status")
@@ -1610,7 +1726,7 @@ def cmd_status():
         current["mode"] = read_mode()
         current["position"] = read_position()
         current["positionAt"] = time.time()
-        proc_alive = is_valid_player_proc(current["pid"])
+        proc_alive = is_current_player(current)
         is_expired = dur > 0 and current_elapsed >= dur + 1.5
 
         if proc_alive and not is_expired:
@@ -1621,12 +1737,6 @@ def cmd_status():
                     write_state({k: v for k, v in current.items() if k not in ("history", "mode", "position", "positionAt")})
                 elif current.get("outputDevice") != dev:
                     return cmd_pause()
-            return current
-
-        orphan = find_running_player_pid()
-        if orphan:
-            current["pid"] = orphan
-            write_state(current)
             return current
 
         is_completed = is_expired or (dur > 0 and current_elapsed >= max(15, min(dur - 3, int(dur * 0.95)))) or (dur == 0 and current_elapsed >= 15)
@@ -1722,22 +1832,404 @@ def cmd_check():
         "has_player": bool(player_bin),
         "player": player_bin,
         "has_ytdlp": bool(yt_dlp),
+        "volume": read_volume(),
         "platform": sys.platform
     }
 
-def main():
-    if len(sys.argv) < 2:
-        out = cmd_status()
-        json.dump(out, sys.stdout, ensure_ascii=True)
-        sys.stdout.write("\n")
-        sys.stdout.flush()
-        return
+def parse_search_duration(raw_duration):
+    if raw_duration is None or raw_duration == "" or raw_duration == "NA":
+        return 0
+    try:
+        val = int(float(raw_duration))
+        return val if val >= 0 else 0
+    except (TypeError, ValueError):
+        return 0
 
-    action = sys.argv[1].lower()
+def normalize_search_entry(entry, source):
+    if not isinstance(entry, dict):
+        return None
+    title = (entry.get("title") or "").strip()
+    if not title:
+        return None
+    entry_id = str(entry.get("id") or "").strip()
+    ie_key = str(entry.get("ie_key") or "").strip().lower()
+    raw_url = str(entry.get("url") or "").strip()
+    webpage_url = str(entry.get("webpage_url") or "").strip()
+
+    if source == "youtube":
+        if ie_key == "youtubetab":
+            return None
+        candidate = webpage_url or raw_url
+        low = candidate.lower()
+        if any(seg in low for seg in ("/channel/", "/@", "/user/", "/c/", "/playlist", "music.youtube.com/browse/")):
+            return None
+        if ("youtube.com/watch" in low and "v=" in low) or "youtu.be/" in low:
+            url = candidate
+        elif ie_key == "youtube" and entry_id:
+            url = f"https://www.youtube.com/watch?v={entry_id}"
+        else:
+            return None
+    else:
+        if ie_key in ("soundcloudplaylist", "soundcloudset"):
+            return None
+        url = webpage_url or raw_url
+        low = url.lower()
+        if not (low.startswith("http://") or low.startswith("https://")) or "/sets/" in low:
+            return None
+        if ie_key and ie_key != "soundcloud":
+            return None
+
+    uploader = str(entry.get("channel") or entry.get("uploader") or "").strip()
+    return {
+        "id": entry_id or url,
+        "title": title,
+        "url": url,
+        "duration": parse_search_duration(entry.get("duration")),
+        "isLive": entry.get("live_status") == "is_live",
+        "uploader": uploader,
+        "source": source,
+    }
+
+def parse_duration_text(txt):
+    if not txt:
+        return 0
+    parts = [p for p in str(txt).strip().split(":") if p.isdigit()]
+    if len(parts) == 2:
+        return int(parts[0]) * 60 + int(parts[1])
+    if len(parts) == 3:
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+    return 0
+
+def certifi_ssl_context():
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return None
+
+def read_http_response(resp):
+    raw = resp.read()
+    if "gzip" in (resp.headers.get("Content-Encoding") or "").lower():
+        raw = gzip.decompress(raw)
+    return raw.decode("utf-8", errors="replace")
+
+def fetch_http_text(url, data=None, headers=None, timeout=8):
+    req_headers = {
+        "User-Agent": USER_AGENT,
+        "Accept-Encoding": "gzip",
+    }
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, data=data, headers=req_headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return read_http_response(resp)
+    except urllib.error.URLError as e:
+        if isinstance(getattr(e, "reason", None), ssl.SSLCertVerificationError):
+            ctx = certifi_ssl_context()
+            if ctx is not None:
+                with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                    return read_http_response(resp)
+        raise
+
+def extract_yt_runs_text(node):
+    if not isinstance(node, dict):
+        return ""
+    if "simpleText" in node:
+        return str(node.get("simpleText") or "")
+    runs = node.get("runs")
+    if isinstance(runs, list):
+        return "".join(str(r.get("text") or "") for r in runs if isinstance(r, dict))
+    return ""
+
+def search_youtube_fast(query, limit=8):
+    try:
+        payload = json.dumps({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20250101.00.00",
+                    "hl": "en",
+                    "gl": "US",
+                }
+            },
+            "query": query,
+            "params": "EgIQAQ==",
+        }).encode("utf-8")
+        raw = fetch_http_text(
+            "https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            timeout=8,
+        )
+        data = json.loads(raw)
+    except Exception as e:
+        log_debug(f"search_youtube_fast error: {e}")
+        return None, str(e)
+
+    if not isinstance(data, dict) or "contents" not in data:
+        return None, "Unexpected response"
+
+    sections = (
+        data.get("contents", {})
+        .get("twoColumnSearchResultsRenderer", {})
+        .get("primaryContents", {})
+        .get("sectionListRenderer", {})
+        .get("contents", [])
+    )
+    results = []
+    seen_urls = set()
+    for sec in sections:
+        if not isinstance(sec, dict):
+            continue
+        items = sec.get("itemSectionRenderer", {}).get("contents", [])
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            vr = item.get("videoRenderer") or item.get("richItemRenderer", {}).get("content", {}).get("videoRenderer")
+            if not isinstance(vr, dict):
+                continue
+            vid = str(vr.get("videoId") or "").strip()
+            title = extract_yt_runs_text(vr.get("title")).strip()
+            if not vid or not title:
+                continue
+            url = f"https://www.youtube.com/watch?v={vid}"
+            if url in seen_urls:
+                continue
+            seen_urls.add(url)
+            dur_txt = extract_yt_runs_text(vr.get("lengthText")).strip()
+            badges = vr.get("badges") if isinstance(vr.get("badges"), list) else []
+            is_live = (not dur_txt) or any(
+                "LIVE" in str(b.get("metadataBadgeRenderer", {}).get("style") or "").upper()
+                for b in badges if isinstance(b, dict)
+            )
+            uploader = (
+                extract_yt_runs_text(vr.get("ownerText"))
+                or extract_yt_runs_text(vr.get("longBylineText"))
+            ).strip()
+            results.append({
+                "id": vid,
+                "title": title,
+                "url": url,
+                "duration": 0 if is_live else parse_duration_text(dur_txt),
+                "isLive": is_live,
+                "uploader": uploader,
+                "source": "youtube",
+            })
+            if len(results) >= limit:
+                return results, None
+    return results, None
+
+def read_sc_client_id():
+    try:
+        if os.path.isfile(SC_CLIENT_ID_FILE):
+            with open(SC_CLIENT_ID_FILE, "r", encoding="utf-8") as f:
+                cid = f.read().strip()
+            if re.fullmatch(r"[a-zA-Z0-9]{20,40}", cid):
+                return cid
+    except OSError:
+        pass
+    return None
+
+def write_sc_client_id(cid):
+    ensure_cache_dir()
+    tmp_file = f"{SC_CLIENT_ID_FILE}.tmp.{os.getpid()}"
+    try:
+        fd = os.open(tmp_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with open(fd, "w", encoding="utf-8") as f:
+            f.write(cid)
+        os.replace(tmp_file, SC_CLIENT_ID_FILE)
+        if sys.platform != "win32":
+            try:
+                os.chmod(SC_CLIENT_ID_FILE, 0o600)
+            except OSError:
+                pass
+    except OSError:
+        if os.path.exists(tmp_file):
+            try:
+                os.remove(tmp_file)
+            except OSError:
+                pass
+
+def fetch_sc_client_id():
+    html = fetch_http_text("https://soundcloud.com", timeout=8)
+    scripts = re.findall(r'src="(https://a-v2\.sndcdn\.com/assets/[^"]+\.js)"', html)
+    for script_url in reversed(scripts[-6:]):
+        js_text = fetch_http_text(script_url, timeout=8)
+        match = re.search(r'client_id\s*:\s*"([a-zA-Z0-9]{20,40})"', js_text)
+        if match:
+            cid = match.group(1)
+            write_sc_client_id(cid)
+            return cid
+    return None
+
+def search_soundcloud_fast(query, limit=8):
+    try:
+        client_id = read_sc_client_id() or fetch_sc_client_id()
+    except Exception as e:
+        log_debug(f"sc client_id error: {e}")
+        return None, str(e)
+    if not client_id:
+        return None, "Unavailable"
+
+    encoded_q = urllib.parse.quote(query)
+    raw = None
+    for attempt in range(2):
+        api_url = f"https://api-v2.soundcloud.com/search/tracks?q={encoded_q}&client_id={client_id}&limit={min(20, limit + 4)}"
+        try:
+            raw = fetch_http_text(api_url, timeout=8)
+            break
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403) and attempt == 0:
+                try:
+                    client_id = fetch_sc_client_id()
+                    if client_id:
+                        continue
+                except Exception as refresh_err:
+                    return None, str(refresh_err)
+            log_debug(f"search_soundcloud_fast http error: {e}")
+            return None, str(e)
+        except Exception as e:
+            log_debug(f"search_soundcloud_fast error: {e}")
+            return None, str(e)
+
+    if not raw:
+        return None, "Empty response"
+
+    try:
+        data = json.loads(raw)
+    except ValueError as e:
+        return None, str(e)
+
+    results = []
+    seen_urls = set()
+    for item in data.get("collection") or []:
+        if not isinstance(item, dict) or item.get("policy") == "BLOCK":
+            continue
+        title = str(item.get("title") or "").strip()
+        url = str(item.get("permalink_url") or "").strip()
+        if not title or not (url.startswith("http://") or url.startswith("https://")) or url in seen_urls:
+            continue
+        seen_urls.add(url)
+        dur_ms = item.get("duration")
+        duration = int(float(dur_ms) // 1000) if isinstance(dur_ms, (int, float)) and dur_ms > 0 else 0
+        user_obj = item.get("user") if isinstance(item.get("user"), dict) else {}
+        uploader = str(user_obj.get("username") or "").strip()
+        results.append({
+            "id": str(item.get("id") or url),
+            "title": title,
+            "url": url,
+            "duration": duration,
+            "isLive": False,
+            "uploader": uploader,
+            "source": "soundcloud",
+        })
+        if len(results) >= limit:
+            break
+    return results, None
+
+def search_tracks_ytdlp(query, source="youtube", limit=8):
+    yt_dlp = find_ytdlp_bin()
+    if not yt_dlp:
+        return [], "Music search needs yt-dlp. Click Install to continue."
+
+    cmd = yt_dlp if isinstance(yt_dlp, list) else [yt_dlp]
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    extra_args = []
+    if os.path.isfile(COOKIES_FILE):
+        extra_args.extend(["--cookies", COOKIES_FILE])
+
+    fetch_limit = min(max(limit + 4, 10), 16)
+    prefix = "scsearch" if source == "soundcloud" else "ytsearch"
+    target = f"{prefix}{fetch_limit}:{query}"
+
+    try:
+        r = run_cmd(
+            [*cmd, "--encoding", "utf-8", "--no-warnings", "--flat-playlist", "--dump-single-json", *extra_args, target],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=18,
+        )
+    except subprocess.TimeoutExpired:
+        log_debug(f"cmd_search timeout for source={source}")
+        return [], "Search timed out. Please try again."
+    except Exception as e:
+        log_debug(f"cmd_search exception: {e}")
+        return [], "Could not search right now. Please try again."
+
+    if r.returncode == 0:
+        if not (r.stdout and r.stdout.strip()):
+            return [], None
+        try:
+            payload = json.loads(r.stdout)
+        except ValueError as e:
+            log_debug(f"cmd_search json parse error: {e}")
+            return [], "Could not read search results. Please try again."
+        raw_entries = payload.get("entries") or []
+        results = []
+        seen_urls = set()
+        for entry in raw_entries:
+            item = normalize_search_entry(entry, source)
+            if not item or item["url"] in seen_urls:
+                continue
+            seen_urls.add(item["url"])
+            results.append(item)
+            if len(results) >= limit:
+                break
+        return results, None
+
+    err_msg = r.stderr.strip() if r.stderr else ""
+    if "Sign in to confirm you're not a bot" in err_msg or "Sign in to confirm you’re not a bot" in err_msg:
+        log_debug(f"cmd_search bot_check: {err_msg}")
+        return [], "YouTube temporarily limited requests. Try SoundCloud or wait a moment."
+    log_debug(f"cmd_search error: returncode={r.returncode}, stderr={err_msg}")
+    return [], "Could not search right now. Please try again."
+
+def search_tracks(query, source="youtube", limit=8):
+    if source == "soundcloud":
+        results, err = search_soundcloud_fast(query, limit)
+    else:
+        results, err = search_youtube_fast(query, limit)
+    if err is None and results is not None:
+        return results, None
+    return search_tracks_ytdlp(query, source, limit)
+
+def cmd_search(raw_query, raw_source="youtube", raw_limit=8):
+    if not isinstance(raw_query, str):
+        return {"status": "error", "error": "Enter a song name or artist to search.", "results": []}
+    clean_query = raw_query
+    for ch in ("\r", "\n", "\0", "\t"):
+        clean_query = clean_query.replace(ch, " ")
+    clean_query = clean_query.strip()[:200].strip()
+    if not clean_query:
+        return {"status": "error", "error": "Enter a song name or artist to search.", "results": []}
+
+    source = "soundcloud" if isinstance(raw_source, str) and raw_source.strip().lower() == "soundcloud" else "youtube"
+    try:
+        limit = max(1, min(15, int(raw_limit)))
+    except (TypeError, ValueError):
+        limit = 8
+
+    results, err = search_tracks(clean_query, source, limit)
+    if err:
+        return {"status": "error", "error": err, "query": clean_query, "source": source, "results": []}
+    return {"status": "ok", "query": clean_query, "source": source, "results": results}
+
+def run_action(action):
     if action == "play":
         url = sys.argv[2] if len(sys.argv) > 2 else ""
         preset = sys.argv[3] if len(sys.argv) > 3 else None
         out = cmd_play(url, preset)
+    elif action == "search":
+        query = sys.argv[2] if len(sys.argv) > 2 else ""
+        source = sys.argv[3] if len(sys.argv) > 3 else "youtube"
+        limit = sys.argv[4] if len(sys.argv) > 4 else 8
+        out = cmd_search(query, source, limit)
     elif action == "prefetch":
         out = cmd_prefetch()
     elif action == "enqueue":
@@ -1762,6 +2254,8 @@ def main():
         out = cmd_pause()
     elif action == "resume":
         out = cmd_resume()
+    elif action == "volume":
+        out = cmd_volume(sys.argv[2] if len(sys.argv) > 2 else None)
     elif action == "stop":
         out = cmd_stop()
     elif action == "clear-queue":
@@ -1784,6 +2278,20 @@ def main():
     else:
         out = {"status": "error", "error": f"Unknown action: {action}", "playing": False}
 
+    return out
+
+def main():
+    action = sys.argv[1].lower() if len(sys.argv) > 1 else "status"
+    if action in ("play", "pause", "resume", "volume", "stop", "next", "prev", "toggle", "status", "seek", "jump", "enqueue", "clear-queue"):
+        with playback_lock(blocking=action != "status") as locked:
+            out = run_action(action) if locked else None
+    else:
+        out = run_action(action)
+
+    if out:
+        out.pop("streamUrl", None)
+        out.pop("volumePort", None)
+        out.pop("processStarted", None)
     json.dump(out, sys.stdout, ensure_ascii=True)
     sys.stdout.write("\n")
     sys.stdout.flush()
