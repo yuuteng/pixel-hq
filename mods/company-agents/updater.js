@@ -118,8 +118,13 @@ async function publishedReleases() {
     const batch = await github(`releases?per_page=100&page=${page}`);
     if (!Array.isArray(batch)) throw new Error("Could not read Pixel HQ releases from GitHub.");
     releases.push(...batch.map(parseRelease).filter(Boolean));
-    if (batch.length < 100) return releases.sort((a, b) => compareVersions(b.version, a.version));
+    if (batch.length < 100) break;
   }
+  if (!releases.length) {
+    const latest = parseRelease(await github("releases/latest"));
+    if (latest) releases.push(latest);
+  }
+  return releases.sort((a, b) => compareVersions(b.version, a.version));
 }
 
 function notesForUpgrade(releases, from, to) {
