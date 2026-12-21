@@ -5,12 +5,18 @@ import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextView } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, settings, openOverlay, closeOverlay, props, window, layout, appHome, exec, readTextFile, writeTextFile, nextCommand, hc, knownAgents, checking } from "herdr";
 import { figureFor, load } from "./figures.js";
-import { agentOf, speciesOf, duckWidth, duckMood, mood, DUCK_CENTER, IDLE_SNOOZE, IDLE_URGE } from "./duck.js";
+import { agentOf, duckWidth, duckMood, mood, DUCK_CENTER, IDLE_SNOOZE, IDLE_URGE } from "./duck.js";
 import { scene, sceneLayout, yHorizon } from "./scene.js";
 import { Editor } from "./editor.js";
+import { castSpecies, castAgents } from "./cast.js";
 import { checkPixelHqUpdate, executePixelHqUpdate, getPixelHqChangelog, readInstalledRelease, restorePixelHqUpdate } from "./updater.js";
 import { snapshot, clashes, hire, agentTaskArgv } from "./crew.js";
+import { openFigures, find, box, narrow, toggleSidebar, leadPanes, title, RANK, kidStatus, sortOf, SECTION, SECTION_STATUS, activityAll, blockedSubAgents, dayKey, freshDay, duration, modelOf, vitalsTip, vitalsBars, progOf, CODEX_VITALS_PY, agyTranscriptVitals } from "./helpers.js";
+import { setupOpenCode, setupOpenCodeHp, setupHermes, announceHermes, setupClaude, setupAntigravity, setupCodex } from "./integrations.js";
+import { openHire, doHire } from "./hire.js";
+import { sortMenu, needsYou, workloadView, workloadHeight, todayView, changelog } from "./dialogs.js";
 
+// The figure editor, as a dialog; `space` opens it on that space's pick.
 // Jira address and project keys, read by company-prs/sessions.py from ~/.config/pixel-hq/tickets.json.
 const ticketCfg = () => shared("pixel-hq.config") ?? {};
 const ticketIn = (text) => {
@@ -18,310 +24,7 @@ const ticketIn = (text) => {
   return keys ? (String(text ?? "").match(new RegExp(`\\b(?:${keys})-\\d+\\b`, "i"))?.[0]?.toUpperCase() ?? null) : null;
 };
 const openTicket = (key) => { const base = ticketCfg().jira_url; if (base) exec("open", [`${base}/browse/${key}`]).catch(() => null); };
-
-// The figure editor, as a dialog; `space` opens it on that space's pick.
-const openFigures = (space) => openOverlay({ mod: "company-agents", kind: "dialog", frame: "none", width: 860, height: 640, props: { figures: true, ...(space ? { space } : {}) } });
-
-function find(node, id) {
-  if (node?.id === id) return node;
-  for (const child of node?.children ?? []) {
-    const found = find(child, id);
-    if (found) return found;
-  }
-  return null;
-}
-
-const notch = (c, [l, r, t, b]) => [
-  div().absolute().left(l + 2).right(r + 2).top(t).bottom(b).bg(c),
-  div().absolute().left(l).right(r).top(t + 2).bottom(b + 2).bg(c),
-];
-const box = (frame, fill, shadow) => [
-  ...notch(shadow, [2, 0, 2, 0]),
-  ...notch(frame, [0, 2, 0, 2]),
-  ...notch(fill, [2, 4, 2, 4]),
-];
-
-// The sidebar's rail goes by its width, not a flag: dragging its edge narrows it too.
-const narrow = () => (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
-
-// To the rail (on macOS wide enough for the traffic lights), or back to the width it had.
-function toggleSidebar() {
-  const width = find(layout(), "sidebar")?.size?.px;
-  if (!narrow()) setShared("sidebar.width", width);
-  // Mods edited before the rail went by width still read the flag.
-  setShared("sidebar.collapsed", !narrow());
-  run("layout.resize", { id: "sidebar", px: narrow() ? (shared("sidebar.width") ?? 268) : window()?.platform === "macos" ? 76 : 44 });
-}
-
-const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
-
-function leadPanes(all) {
-  const leads = new Map();
-  for (const p of all) {
-    if (!p.terminal) continue;
-    const current = leads.get(p.tab);
-    // First agent, else first focused terminal, else first terminal in the tab.
-    if (!current || (!current.program?.agent && (p.program?.agent || (!current.focused && p.focused)))) leads.set(p.tab, p);
-  }
-  return leads;
-}
-
-function title(tab, l) {
-  const prog = l?.program?.name;
-  const live = clean(l?.title);
-  const telling = live && live !== prog && !/^[~/]|^[A-Za-z]:\\/.test(live) && !live.includes("@") && live.toLowerCase() !== l?.program?.key;
-  return (tab.name === prog || !tab.named) && telling ? live : tab.name;
-}
-const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
-// A sub-agent without a pane isn't in agents(): its raw word, error counting as
-// blocked. It's never done: it reports to its parent, and the parent's done is the news.
-const kidStatus = (k, listed) => {
-  const s = listed.get(k.address) ?? k.status;
-  return s === "error" ? "blocked" : s === "done" ? "idle" : s;
-};
-const SORTS = [
-  { id: "priority", label: "Priority", icon: "clock" },
-  { id: "grouped", label: "Grouped by space", icon: "layers" },
-];
-const sortOf = () => SORTS.find((s) => s.id === shared("agents.sort")) ?? SORTS[0];
-const SECTION = { 4: "Needs you", 3: "Done", 2: "Working", 1: "Idle" };
-const SECTION_STATUS = { 4: "blocked", 3: "done", 2: "working" };
-
-// How much is going on at each desk, from any agent that reports it: Hermes through its plugin, Claude Code through a hook
-// (see README). Interns: running sub-agents (agent.threads) plus the live child terminals the agent started with `hc run`
-// (each in its own species and mood). Runners and the server rack: shell work (agent.jobs: commands in flight plus background
-// processes). A job turns amber past a minute: agent.jobs_long says how many, or agent.jobs_started lists start times (ms)
-// for reporters that only run when a job starts or ends.
-function activityAll(all) {
-  return new Map(all.map((k) => {
-    const labels = k.labels ?? {};
-    const n = (v) => { const x = Number.parseInt(v, 10); return Number.isFinite(x) && x > 0 ? x : 0; };
-    const kids = all.filter((c) => c.parent === k.address && c.state === "live");
-    const interns = [
-      ...Array.from({ length: Math.min(n(labels["agent.threads"]), 50) }, () => ({ status: "working", species: speciesOf(progOf(k), tabNameOf(k)) })),
-      ...kids.map((c) => ({ status: String(c.status?.state ?? c.status ?? "idle"), species: speciesOf(progOf(c)) })),
-    ];
-    const jobs = Math.min(n(labels["agent.jobs"]), 99);
-    const now = Date.now();
-    const aged = String(labels["agent.jobs_started"] ?? "").split(",").filter((t) => { const ms = Number(t); return ms > 0 && now - ms > 60000; }).length;
-    return [k.address, { interns, jobs, long: Math.min(jobs, Math.max(n(labels["agent.jobs_long"]), aged)) }];
-  }));
-}
-
-// Today, for the plant and the clock: tasks shipped (an agent going from working to idle or done), time agents spent working, and
-// where. Kept by the office copy in localStorage and shared ("pixel-hq.today") for the clock's popup; it starts over each day.
-const dayKey = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-const freshDay = () => ({ day: dayKey(), shipped: 0, workMs: 0, bySpace: {} });
-
-function duration(ms) {
-  const m = Math.floor(ms / 60000);
-  if (m < 1) return "<1m";
-  if (m < 60) return `${m}m`;
-  const h = Math.floor(m / 60);
-  return h < 24 ? `${h}h` : `${Math.floor(h / 24)}d`;
-}
-
-function thinBar(t, pct, color, width) {
-  const fill = pct > 0 ? Math.max(2, Math.round((width * pct) / 100)) : 0;
-  return div().w(width).h(3).flex_none().bg(t.border)
-    .child(div().h_full().bg(color).w(fill));
-}
-const hpColor = (t, pct) => (pct >= 80 ? t.ansi1 : pct >= 60 ? t.ansi3 : t.ansi2);
-const spColor = (t, left) => (left <= 10 ? t.ansi1 : left <= 30 ? t.ansi3 : "#89b4fa");
-const modelOf = (ctx) => (ctx.model ? [ctx.model, ctx.effort].filter(Boolean).join(" · ") : ctx.effort ? `effort ${ctx.effort}` : "");
-const vitalsTip = (ctx) => [ctx.pct != null ? `Context ${ctx.pct}% used` : null, ctx.quota != null ? `${ctx.quota}% of the quota window left` : null, modelOf(ctx)].filter(Boolean).join(" · ");
-function vitalsBars(t, ctx, id, width) {
-  return v_flex().id(id).gap(2)
-    .when(ctx.pct != null, (el) => el.child(thinBar(t, ctx.pct, hpColor(t, ctx.pct), width)))
-    .when(ctx.quota != null, (el) => el.child(thinBar(t, ctx.quota, spColor(t, ctx.quota), width)));
-}
-
-// Reads the Antigravity transcript for a workspace: the last conversation the CLI logged for it, then the last
-// usage line with token counts. Pure file reads through the mod's own file API, so it behaves the same on every
-// platform (the former lsof-based path needed sh and Unix).
-const homeDir = () => process.env.HOME ?? process.env.USERPROFILE ?? "";
-const agyHome = () => process.env.AGY_HOME ?? `${homeDir()}/.gemini/antigravity-cli`;
 const tabNameOf = (a) => { const tb = spaces().flatMap((s) => s.tabs).find((x) => x.id === a?.tab); return tb?.named ? tb.name : ""; };
-const progOf = (a) => {
-  const fg = a?.foreground;
-  const fgArgv = Array.isArray(fg?.argv) ? fg.argv.join(" ") : "";
-  const argv = Array.isArray(a?.argv) ? a.argv.join(" ") : "";
-  const pool = [
-    a?.program?.key,
-    a?.program?.name,
-    a?.agent,
-    a?.report?.app,
-    a?.status?.app,
-    a?.app,
-    fg?.name,
-    a?.name,
-    a?.title,
-    fgArgv,
-    argv,
-    a?.labels?.["codex.model"] ? "codex" : null,
-    a?.labels?.["claude.model"] ? "claude" : null,
-    a?.labels?.["agy.model"] ? "antigravity" : null,
-  ];
-  for (const item of pool) {
-    if (!item) continue;
-    const s = String(item).toLowerCase();
-    // Hermes first: it can run on a Claude or Codex model, and its argv may name one.
-    if (/hermes/.test(s)) return "hermes";
-    if (/claude/.test(s)) return "claude";
-    if (/antigravity|agy/.test(s)) return "antigravity";
-    if (/opencode/.test(s)) return "opencode";
-    if (/codex/.test(s)) return "codex";
-  }
-  return String(a?.program?.key ?? a?.program?.name ?? a?.agent ?? fg?.name ?? a?.name ?? a?.title ?? "");
-};
-
-const CODEX_VITALS_PY = `import glob, json, os, subprocess, sys, time
-pid_str = sys.argv[1].strip() if len(sys.argv) > 1 else ""
-cwd = sys.argv[2].strip() if len(sys.argv) > 2 else ""
-home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
-sessions_dir = os.path.join(home, "sessions")
-fpath = None
-if pid_str and pid_str.isdigit():
-  try:
-    r = subprocess.run(["lsof", "-p", str(pid_str), "-Fn"], capture_output=True, text=True, timeout=2)
-    if r.returncode == 0:
-      for line in r.stdout.splitlines():
-        if line.startswith("n") and "/rollout-" in line and line.endswith(".jsonl"):
-          cand = line[1:].strip()
-          if os.path.isfile(cand):
-            fpath = cand
-            break
-  except Exception: pass
-if not fpath and os.path.isdir(sessions_dir):
-  files = glob.glob(os.path.join(sessions_dir, "**", "rollout-*.jsonl"), recursive=True)
-  if files:
-    files.sort(key=lambda x: os.path.getmtime(x), reverse=True)
-    if cwd:
-      norm_cwd = cwd.replace('\\\\', '/').rstrip('/')
-      for cand in files[:40]:
-        try:
-          with open(cand, "r", encoding="utf-8") as f:
-            first = f.readline()
-            if f'"cwd":"{cwd}"' in first or f'"cwd": "{cwd}"' in first or norm_cwd in first.replace('\\\\\\\\', '/'):
-              fpath = cand
-              break
-        except Exception: pass
-    if not fpath:
-      fpath = files[0]
-model = None
-token_ev = None
-if fpath and os.path.isfile(fpath):
-  for _ in range(3):
-    try:
-      with open(fpath, "r", encoding="utf-8") as f:
-        for line in f:
-          if '"model":' in line:
-            try:
-              d = json.loads(line)
-              p = d.get("payload") or {}
-              m = p.get("model") or (p.get("thread_settings") or {}).get("model") or ((p.get("state") or {}).get("collaboration_mode") or {}).get("model")
-              if m and isinstance(m, str): model = m
-            except Exception: pass
-          if '"type":"token_count"' in line:
-            try: token_ev = json.loads(line)
-            except Exception: pass
-      if token_ev and model: break
-    except Exception: pass
-    time.sleep(0.05)
-if not model:
-  cfg = os.path.join(home, "config.toml")
-  if os.path.isfile(cfg):
-    try:
-      for line in open(cfg, "r", encoding="utf-8"):
-        s = line.strip()
-        if s.startswith("model =") or s.startswith("model="):
-          model = s.split("=", 1)[1].strip().strip('"').strip("'")
-          break
-    except Exception: pass
-pct = None
-quota = None
-if token_ev:
-  info = (token_ev.get("payload") or {}).get("info") or {}
-  used = (info.get("last_token_usage") or {}).get("total_tokens") or (info.get("total_token_usage") or {}).get("total_tokens") or 0
-  win = info.get("model_context_window") or 0
-  if win > 0:
-    pct = max(0, min(100, round(used * 100 / win)))
-  rl = (token_ev.get("payload") or {}).get("rate_limits") or {}
-  primary = rl.get("primary") or {}
-  used_pct = primary.get("used_percent")
-  if isinstance(used_pct, (int, float)) and 0 <= used_pct <= 100:
-    quota = max(0, min(100, round(100 - used_pct)))
-print(json.dumps({"pct": pct, "model": model or "codex", "quota": quota}))
-`;
-
-const AGY_VITALS_PY = `import json, os, sys
-cwd = sys.argv[1] if len(sys.argv) > 1 else ""
-home = os.environ.get("AGY_HOME") or os.path.expanduser("~/.gemini/antigravity-cli")
-hist = os.path.join(home, "history.jsonl")
-if os.path.exists(hist):
-  cid = None
-  needle = f'"workspace":"{cwd}"'
-  needle_sp = f'"workspace": "{cwd}"'
-  try:
-    for line in open(hist, "r", encoding="utf-8"):
-      if needle in line or needle_sp in line:
-        try:
-          d = json.loads(line)
-          if d.get("conversationId"): cid = d["conversationId"]
-        except Exception: pass
-  except Exception: pass
-  if cid:
-    tp = os.path.join(home, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
-    if os.path.exists(tp):
-      last = None
-      try:
-        for line in open(tp, "r", encoding="utf-8"):
-          if '"input_tokens":' in line:
-            try: last = json.loads(line)
-            except Exception: pass
-        if last:
-          used = int(last.get("input_tokens") or 0) + int(last.get("cache_read_tokens") or 0)
-          pct = max(0, min(100, round(used * 100 / 1000000)))
-          print(json.dumps({"pct": pct, "model": last.get("model") or "agy"}))
-      except Exception: pass
-`;
-
-const agyTranscriptVitals = async (cwd, machine) => {
-  if (!cwd) return null;
-  if (machine) {
-    try {
-      const r = await exec("python3", ["-c", AGY_VITALS_PY, cwd], { on: machine, timeout: 6000 }).catch(() => null);
-      if (r?.code === 0 && r.stdout) {
-        const ev = JSON.parse(r.stdout.trim().split("\n").pop());
-        if (ev && typeof ev.pct === "number") return ev;
-      }
-    } catch {}
-    return null;
-  }
-  let hist;
-  try { hist = await readTextFile(`${agyHome()}/history.jsonl`); } catch { return null; }
-  const needle = `"workspace":${JSON.stringify(cwd)}`;
-  let conversationId = null;
-  for (const line of String(hist).split("\n")) {
-    if (!line.includes(needle)) continue;
-    const m = line.match(/"conversationId":"([^"]+)"/);
-    if (m) conversationId = m[1];
-  }
-  if (!conversationId) return null;
-  let transcript;
-  try { transcript = await readTextFile(`${agyHome()}/brain/${conversationId}/.system_generated/logs/transcript.jsonl`); } catch { return null; }
-  const lines = String(transcript).split("\n");
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (!lines[i].includes('"input_tokens":')) continue;
-    try {
-      const ev = JSON.parse(lines[i]);
-      const used = (Number(ev?.input_tokens) || 0) + (Number(ev?.cache_read_tokens) || 0);
-      if (!(used > 0)) return null;
-      return { pct: Math.max(0, Math.min(100, Math.round((used * 100) / 1000000))), model: ev?.model ?? "agy" };
-    } catch { return null; }
-  }
-  return null;
-};
 
 export default class Agents extends View {
   init(_props, cx) {
@@ -335,6 +38,10 @@ export default class Agents extends View {
       if (props()?.update) cx.spawn(async (cx) => {
         if (shared("pixel-hq.updating")) await restorePixelHqUpdate(cx);
         else if (shared("pixel-hq.new-version")) await executePixelHqUpdate(cx);
+      });
+      if (props()?.checkUpdate) cx.spawn(async (cx) => {
+        await checkPixelHqUpdate(true, true, cx);
+        cx.notify();
       });
       return;
     }
@@ -360,6 +67,20 @@ export default class Agents extends View {
     loadNames(cx);
     cx.timer.every(3000, loadNames);
     this.folded = new Set();
+    // Made here, not in the task below: an input state created inside a task is released when it ends.
+    const sessionSearch = InputState.new({ placeholder: "Find a session" });
+    sessionSearch.on("change", (_e, cx) => cx.notify());
+    if (!checking() && window()?.platform === "macos") cx.spawn(async (cx) => {
+      // Older updaters may fall back to a file list that predates this optional panel.
+      const linked = await import("./linked-sessions.js").catch(() => null);
+      if (!linked) return;
+      this.linkedSessions = new linked.SessionHistory(sessionSearch);
+      cx.timer.every(5000, (cx) => {
+        if (!narrow()) this.linkedSessions.refresh(cx, true);
+      });
+      cx.notify();
+      await linked.setupGeminiSessionHook?.();
+    });
     // Where the person dragged each pet: fractions of the panel, kept across restarts.
     try { this.petpos = JSON.parse(localStorage.getItem("petpos") ?? "{}"); } catch { this.petpos = {}; }
     this.drag = null;
@@ -378,6 +99,10 @@ export default class Agents extends View {
     this.repoInput = InputState.new({ placeholder: "Repo folder" });
     this.ticketInput.on("submit", (_e, cx) => this.doHire(cx));
     this.repoInput.on("submit", (_e, cx) => this.doHire(cx));
+    // Each new agent gets its figure here; the views read the pick from shared state.
+    const recast = (cx) => { if (castAgents(agents().map((a) => ({ address: a.address, tab: a.tab, program: progOf(a) })))) cx.notify(); };
+    recast(cx);
+    cx.timer.every(1000, recast);
     // Jira ticket per desk, from the Claude session name (company-prs/sessions.py); shared with the pane header.
     this.sessions = {};
     this.pollSessions(cx);
@@ -393,7 +118,7 @@ export default class Agents extends View {
     this.scanCodex(cx);
     cx.timer.every(8000, (cx) => this.scanCodex(cx));
     // `company-agents.hire` (a key binding, or herdr-app do) opens the hire form.
-    cx.spawn(async (cx) => { for (;;) { const c = await nextCommand(); if (c === "hire") this.openHire(cx); if (c === "update") this.runUpdate(cx); if (c === "changelog") this.openChangelog(); if (c === "needsYou") this.openNeedsYou(); } });
+    cx.spawn(async (cx) => { for (;;) { const c = await nextCommand(); if (c === "hire") this.openHire(cx); if (c === "update") this.runUpdate(cx); if (c === "checkUpdate") this.checkForUpdate(cx); if (c === "changelog") this.openChangelog(); if (c === "needsYou") this.openNeedsYou(); if (c === "workload") this.openWorkload(); } });
     // OpenCode 1.x does not report a status by itself, so without help it never gets a desk. Once, if OpenCode is installed, drop its
     // status plugin (this mod's opencode-status.js) into OpenCode's plugins folder. Only ever replaces Pixel HQ's own older copy;
     // deleting the file removes it for good.
@@ -420,9 +145,9 @@ export default class Agents extends View {
     cx.timer.every(5000, (cx) => this.announceHermes(cx));
     if (!checking()) cx.spawn(async (cx) => {
       await restorePixelHqUpdate(cx);
-      await checkPixelHqUpdate(true);
+      await checkPixelHqUpdate(true, false, cx);
     });
-    cx.timer.every(6 * 3600 * 1000, (cx) => checkPixelHqUpdate(true).then(() => cx.notify()).catch(() => {}));
+    cx.timer.every(6 * 3600 * 1000, (cx) => checkPixelHqUpdate(true, false, cx).then(() => cx.notify()).catch(() => {}));
     // Now and then (every 14 to 32 s) one idle pet steps out beside its desk for about 3.6 s, then comes back.
     this.out = null;
     this.breakerList = [];
@@ -467,7 +192,7 @@ export default class Agents extends View {
 
   // Stamps agents whose state changed. Done and idle count as one: looking at a
   // finished agent turns done into idle, and looking isn't the agent doing anything.
-  track(list, now, cx) {
+  track(list, now, cx, subs = []) {
     let dirty = false;
     for (const a of list) {
       const s = a.status === "done" ? "idle" : a.status;
@@ -478,10 +203,16 @@ export default class Agents extends View {
       this.changed[a.address] = { s, at: now };
       dirty = true;
     }
+    for (const k of subs) {
+      const s = kidStatus(k) ?? "idle";
+      if (this.changed[k.address]?.s === s) continue;
+      this.changed[k.address] = { s, at: now };
+      dirty = true;
+    }
     if (!dirty) return;
     if (this.hasPending()) this.flushPending(cx);
     // Gone and old: the list alone is empty right after a start.
-    const listed = new Set(list.map((a) => a.address));
+    const listed = new Set([...list.map((a) => a.address), ...subs.map((k) => k.address)]);
     for (const [k, c] of Object.entries(this.changed)) if (!listed.has(k) && now - c.at > 30 * 86400000) delete this.changed[k];
     try { localStorage.setItem("changed", JSON.stringify(this.changed)); } catch { /* storage blocked: the shared stamps still carry for this session */ }
     // The floor copy and the needs-you popup are separate copies with separate storage: share the stamps so the popup sorts truthfully.
@@ -565,169 +296,11 @@ export default class Agents extends View {
   }
 
   sortMenu(t) {
-    const on = sortOf().id;
-    return div()
-      .relative()
-      .w(200)
-      .children(box("#45475a", "#181825", "#11111b"))
-      .child(
-        v_flex()
-          .relative()
-          .p(6)
-          .font_family("JetBrains Mono")
-          .text_size(11)
-          .child(
-            h_flex()
-              .px(6)
-              .pt(2)
-              .pb(4)
-              .border_b(1)
-              .border_color("#313244")
-              .justify_between()
-              .items_center()
-              .child(div().font_bold().text_size(10).text_color(t.dim).child("SORT AGENTS"))
-              .child(
-                h_flex()
-                  .relative()
-                  .h(20)
-                  .px(6)
-                  .items_center()
-                  .justify_center()
-                  .cursor_pointer()
-                  .children(box("#45475a", "#313244", "#11111b"))
-                  .hover((s) => s.text_color("#ffffff"))
-                  .on_click(() => closeOverlay(props().overlay))
-                  .child(div().font_family("JetBrains Mono").text_size(8.5).font_bold().text_color("#a6adc8").child("ESC"))
-              )
-          )
-          .child(
-            v_flex()
-              .py(2)
-              .gap(2)
-              .children(
-                SORTS.map((s) =>
-                  h_flex()
-                    .id(`sort-${s.id}`)
-                    .h(28)
-                    .px(8)
-                    .gap(8)
-                    .items_center()
-                    .cursor_pointer()
-                    .text_color(t.foreground)
-                    .hover((el) => el.bg("#313244"))
-                    .on_click(() => {
-                      setShared("agents.sort", s.id);
-                      closeOverlay(props().overlay);
-                    })
-                    .child(svg(`mods/company-agents/${s.icon}.svg`).size(13).flex_none().text_color(t.muted))
-                    .child(div().flex_1().child(s.label.toUpperCase()))
-                    .when(s.id === on, (el) => el.child(div().size(6).bg(t.accent)))
-                )
-              )
-          )
-      );
+    return sortMenu(this, t);
   }
 
   needsYou(t) {
-    const now = Date.now();
-    const raw = shared("pixel-hq.changed");
-    const changed = raw && typeof raw === "object" ? raw : {};
-    const stamp = (a) => changed[a.address]?.at ?? null;
-    const waiting = agents()
-      .filter((a) => a.status === "blocked")
-      .sort((a, b) => {
-        const [sa, sb] = [stamp(a), stamp(b)];
-        if (sa !== null && sb !== null) return sa - sb;
-        if (sa !== null) return -1;
-        if (sb !== null) return 1;
-        return a.seq - b.seq;
-      });
-    const mono = "JetBrains Mono";
-    const paneList = panes();
-    const leads = leadPanes(paneList);
-    const tabs = new Map(spaces().flatMap((s) => s.tabs).map((tab) => [tab.id, tab]));
-    const tabCounts = new Map();
-    for (const a of waiting) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
-    const nameOf = (a) => {
-      const tab = tabs.get(a.tab);
-      const many = (tabCounts.get(a.tab) ?? 0) > 1;
-      const label = tab ? title(many ? { ...tab, named: false } : tab, many ? a : leads.get(a.tab)) : (clean(a.title) || a.program?.name || a.tab_name || a.address);
-      return /^\d+$/.test(label) ? (a.program?.name || label) : label;
-    };
-    const h = Math.min(440, Math.max(150, 52 + waiting.length * 56));
-    return div()
-      .relative()
-      .w(340)
-      .h(h)
-      .children(box("#45475a", "#181825", "#11111b"))
-      .child(
-        v_flex()
-          .relative()
-          .size_full()
-          .p(8)
-          .gap(6)
-          .font_family(mono)
-          .child(
-            h_flex()
-              .h(28)
-              .px(6)
-              .pb(4)
-              .border_b(1)
-              .border_color("#313244")
-              .items_center()
-              .justify_between()
-              .child(
-                h_flex().gap(6).items_center()
-                  .child(div().font_family(mono).font_bold().text_size(11).text_color("#f9e2af").child("NEEDS YOU"))
-                  .when(waiting.length > 0, (el) => el.child(div().text_size(9.5).text_color(t.dim).child(`(${waiting.length})`)))
-              )
-              .child(
-                h_flex()
-                  .relative()
-                  .h(20)
-                  .px(6)
-                  .items_center()
-                  .justify_center()
-                  .cursor_pointer()
-                  .children(box("#45475a", "#313244", "#11111b"))
-                  .hover((s) => s.text_color("#ffffff"))
-                  .on_click(() => closeOverlay(props()?.overlay))
-                  .child(div().text_size(9).font_bold().text_color("#a6adc8").child("ESC"))
-              )
-          )
-          .child(
-            v_flex()
-              .flex_1()
-              .min_h(0)
-              .overflow_y_scrollbar()
-              .gap(4)
-              .when(waiting.length === 0, (el) => el.child(div().px(10).py(18).text_size(11.5).text_color(t.dim).child("All hands on deck. Nobody needs you right now.")))
-              .children(waiting.map((a) => {
-                const at = stamp(a);
-                const name = nameOf(a);
-                const sub = [a.space_name, a.program?.name, at ? `waiting ${duration(now - at)}` : null].filter(Boolean).join(" · ");
-                return h_flex()
-                  .id(`ny-${a.address}`)
-                  .relative()
-                  .h(50)
-                  .px(6)
-                  .gap(8)
-                  .items_center()
-                  .cursor_pointer()
-                  .children(box("#313244", "#1e1e2e", "#11111b"))
-                  .hover((s) => s.bg("#313244"))
-                  .on_click(() => {
-                    run("pane.focus", { pane: a.pane });
-                    closeOverlay(props()?.overlay);
-                  })
-                  .child(div().flex_none().child(figureFor(a.space_name, "blocked", 34, at ? Math.max(0, now - at) : 0, speciesOf(progOf(a), tabNameOf(a)))))
-                  .child(v_flex().flex_1().min_w(0).gap(1)
-                    .child(div().truncate().font_family(mono).font_bold().text_size(11.5).text_color(t.foreground).child(name))
-                    .child(div().truncate().font_family(mono).text_size(9.5).text_color(t.muted).child(sub)))
-                  .child(div().flex_none().font_family(mono).font_bold().text_size(12).text_color("#89b4fa").child("→"));
-              }))
-          )
-      );
+    return needsYou(this, t);
   }
 
   peek(addr) {
@@ -770,27 +343,28 @@ export default class Agents extends View {
   }
 
   // Live sub-agents of `addr`, depth first, each with the tree lines in front of it.
-  tree(all, addr, lead = []) {
-    const kids = all.filter((k) => k.parent === addr && k.state === "live");
+  tree(all, addr, lead = [], seen = new Set([addr])) {
+    const kids = all.filter((k) => k.parent === addr && k.state === "live" && !seen.has(k.address));
     return kids.flatMap((k, i) => {
       const last = i === kids.length - 1;
+      seen.add(k.address);
       return [
         { t: k, lines: [...lead, last ? "└" : "├"] },
-        ...this.tree(all, k.address, [...lead, last ? "" : "│"]),
+        ...this.tree(all, k.address, [...lead, last ? "" : "│"], seen),
       ];
     });
   }
 
   // A figure that opens the figure editor on its space when right-clicked.
-  figure(space, status, height, waited, id, program) {
+  figure(space, status, height, waited, id, species) {
     return div().id(id).on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openFigures(space); })
-      .child(figureFor(space, status, height, waited, speciesOf(program)));
+      .child(figureFor(space, status, height, waited, species));
   }
 
-  subRow(t, s, shown, compact, space) {
+  subRow(t, s, shown, compact, space, desk) {
     const k = s.t;
     const st = kidStatus(k, this.listed);
-    const pic = this.figure(space, st, 27, this.waitOf(k.address, st, Date.now()), `fig-${k.address}`, progOf(k));
+    const pic = this.figure(space, st, 27, this.waitOf(k.address, st, Date.now()), `fig-${k.address}`, castSpecies(desk, progOf(k)));
     const on = k.address === shown;
     return h_flex()
       .id(`sub-${k.address}`)
@@ -895,7 +469,7 @@ export default class Agents extends View {
           continue;
         }
       }
-      for (const a of agents().filter((x) => /antigravity|agy/.test(progOf(x).toLowerCase()))) {
+      for (const a of agents().filter((x) => progOf(x) === "antigravity")) {
         try {
           const sp = spaces().find((s) => s.id === a.space || (a.space && s.id.endsWith("/" + a.space)));
           const machine = (typeof a.address === "string" && a.address.includes("/")) ? a.address.split("/")[0] : sp?.machine;
@@ -1052,209 +626,50 @@ export default class Agents extends View {
   }
 
   openWorkload() {
-    const act = activityAll(terminals());
-    const n = agents().filter((a) => { const x = act.get(a.address); return x && (x.interns.length || x.jobs); }).length;
-    openOverlay({ mod: "company-agents", kind: "popup", frame: "none", width: 340, height: Math.min(440, Math.max(150, 52 + n * 56)), props: { workload: true } });
+    openOverlay({ mod: "company-agents", kind: "popup", frame: "none", width: 340, height: workloadHeight(), props: { workload: true } });
   }
 
   // The rack's list: every desk with sub-agents or shell jobs running, busiest first; a click shows that agent.
   workloadView(t) {
-    const act = activityAll(terminals());
-    const load = (x) => x.interns.length + x.jobs;
-    const rows = agents().map((a) => ({ a, x: act.get(a.address) })).filter(({ x }) => x && load(x) > 0).sort((p, q) => load(q.x) - load(p.x));
-    const total = rows.reduce((n, { x }) => n + load(x), 0);
-    const mono = "JetBrains Mono";
-    const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
-    const h = Math.min(440, Math.max(150, 52 + rows.length * 56));
-    return div()
-      .relative()
-      .w(340)
-      .h(h)
-      .children(box("#45475a", "#181825", "#11111b"))
-      .child(
-        v_flex()
-          .relative()
-          .size_full()
-          .p(8)
-          .gap(6)
-          .font_family(mono)
-          .child(
-            h_flex()
-              .h(28)
-              .px(6)
-              .pb(4)
-              .border_b(1)
-              .border_color("#313244")
-              .items_center()
-              .justify_between()
-              .child(
-                h_flex().gap(6).items_center()
-                  .child(div().font_family(mono).font_bold().text_size(11).text_color("#a6e3a1").child("SERVER RACK"))
-                  .when(rows.length > 0, (el) => el.child(div().text_size(9.5).text_color(t.dim).child(`(${total} running)`)))
-              )
-              .child(
-                h_flex()
-                  .relative()
-                  .h(20)
-                  .px(6)
-                  .items_center()
-                  .justify_center()
-                  .cursor_pointer()
-                  .children(box("#45475a", "#313244", "#11111b"))
-                  .hover((s) => s.text_color("#ffffff"))
-                  .on_click(() => closeOverlay(props()?.overlay))
-                  .child(div().text_size(9).font_bold().text_color("#a6adc8").child("ESC"))
-              )
-          )
-          .child(
-            v_flex()
-              .flex_1()
-              .min_h(0)
-              .overflow_y_scrollbar()
-              .gap(4)
-              .when(rows.length === 0, (el) => el.child(div().px(10).py(18).text_size(11.5).text_color(t.dim).child("Quiet: no sub-agents or shell jobs running.")))
-              .children(rows.map(({ a, x }) => {
-                const parts = [x.interns.length ? plural(x.interns.length, "sub-agent") : null, x.jobs ? `${plural(x.jobs, "shell job")}${x.long ? ` (${x.long} over a minute)` : ""}` : null].filter(Boolean).join(" · ");
-                return h_flex().id(`wl-${a.address}`).relative().h(52).px(6).gap(8).items_center().cursor_pointer()
-                  .children(box("#313244", "#1e1e2e", "#11111b"))
-                  .hover((st) => st.bg("#313244"))
-                  .on_click(() => { run("agent.focus", { terminal: a.address }); closeOverlay(props().overlay); })
-                  .child(div().flex_none().child(figureFor(a.space_name, a.status, 34, 0, speciesOf(progOf(a), tabNameOf(a)))))
-                  .child(v_flex().flex_1().min_w(0).gap(1)
-                    .child(div().truncate().font_family(mono).font_bold().text_size(11.5).text_color(t.foreground).child([a.space_name, a.program?.name].filter(Boolean).join(" · ")))
-                    .child(div().truncate().font_family(mono).text_size(9.5).text_color(t.muted).child(parts)))
-                  .child(div().flex_none().font_family(mono).font_bold().text_size(12).text_color("#89b4fa").child("→"));
-              }))
-          )
-      );
+    return workloadView(this, t);
   }
 
   // The clock's summary of the day.
   todayView(t) {
-    const raw = shared("pixel-hq.today");
-    const d = raw && raw.day === dayKey() ? raw : freshDay();
-    const top = Object.entries(d.bySpace ?? {}).sort((p, q) => q[1] - p[1])[0];
-    const list = agents();
-    const mono = "JetBrains Mono";
-    const hm = (ms) => { const m = Math.round(ms / 60000); return m < 60 ? `${m}m` : `${Math.floor(m / 60)}h ${m % 60}m`; };
-    const day = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][new Date().getDay()];
-    const line = (label, value) => h_flex().justify_between().px(10).py(4)
-      .child(div().text_size(11.5).text_color(t.muted).child(label))
-      .child(div().text_size(12).font_family(mono).font_bold().text_color(t.foreground).child(value));
-    return div()
-      .relative()
-      .w(300)
-      .children(box("#45475a", "#181825", "#11111b"))
-      .child(
-        v_flex()
-          .relative()
-          .p(8)
-          .gap(4)
-          .font_family(mono)
-          .child(
-            h_flex()
-              .h(28)
-              .px(6)
-              .pb(4)
-              .border_b(1)
-              .border_color("#313244")
-              .items_center()
-              .justify_between()
-              .child(
-                h_flex().gap(6).items_center()
-                  .child(div().font_family(mono).font_bold().text_size(11).text_color("#f9e2af").child("TODAY STATS"))
-                  .child(div().text_size(9.5).text_color(t.dim).child(`${day} ${d.day}`))
-              )
-              .child(
-                h_flex()
-                  .relative()
-                  .h(20)
-                  .px(6)
-                  .items_center()
-                  .justify_center()
-                  .cursor_pointer()
-                  .children(box("#45475a", "#313244", "#11111b"))
-                  .hover((s) => s.text_color("#ffffff"))
-                  .on_click(() => closeOverlay(props()?.overlay))
-                  .child(div().text_size(9).font_bold().text_color("#a6adc8").child("ESC"))
-              )
-          )
-          .child(
-            v_flex().gap(2).pt(2)
-              .child(line("Tasks shipped", String(d.shipped)))
-              .child(line("Time agents worked", hm(d.workMs)))
-              .child(line("Busiest floor", top ? `${top[0]} · ${hm(top[1])}` : "none yet"))
-              .child(line("Working now", String(list.filter((a) => a.status === "working").length)))
-              .child(line("Waiting on you", String(list.filter((a) => a.status === "blocked").length)))
-          )
-      );
+    return todayView(this, t);
   }
 
   openNeedsYou() {
-    const n = agents().filter((a) => a.status === "blocked").length;
+    const list = agents();
+    const n = list.filter((a) => a.status === "blocked").length + blockedSubAgents(terminals(), list).length;
     openOverlay({ mod: "company-agents", kind: "popup", frame: "none", width: 340, height: Math.min(440, Math.max(150, 52 + n * 56)), props: { needsYou: true } });
   }
 
   openHire(cx) {
-    const h = this.hiring;
-    h.open = !h.open;
-    h.error = "";
-    if (h.open) {
-      const sp = spaces().find((x) => x.active);
-      const cwd = panes().find((p) => p.focused)?.cwd;
-      this.repoInput.set_value(sp?.folder || cwd || "");
-      this.ticketInput.set_value("");
-    }
-    cx.notify();
+    return openHire(this, cx);
   }
 
   async doHire(cx) {
-    const h = this.hiring;
-    if (h.busy) return;
-    h.busy = true;
-    h.error = "";
-    cx.notify();
-    try {
-      const { path, branch } = await hire(exec, { ticket: this.ticketInput.value(), repo: this.repoInput.value() });
-      const argv = { claude: ["claude"], codex: ["codex"], opencode: ["opencode"], agy: ["agy"], hermes: ["hermes"] }[h.program] ?? [h.program];
-      run("tab.new", { name: branch, folder: path, argv, space: spaces().find((x) => x.active)?.id });
-      h.open = false;
-      this.ticketInput.set_value("");
-    } catch (e) { h.error = String(e?.message ?? e); }
-    h.busy = false;
-    cx.notify();
+    return doHire(this, cx);
   }
 
   runUpdate(cx) {
     cx.spawn((cx) => executePixelHqUpdate(cx));
   }
 
+  checkForUpdate(cx) {
+    cx.spawn(async (cx) => {
+      await checkPixelHqUpdate(true, true, cx);
+      cx.notify();
+    });
+  }
+
   openChangelog() {
-    openOverlay({ mod: "company-agents", kind: "dialog", frame: "none", width: 0.62, height: 0.84, props: { changelog: true } });
+    openOverlay({ mod: "company-agents", kind: "dialog", frame: "none", width: 680, height: 480, props: { changelog: true } });
   }
 
   changelog(t) {
-    const log = getPixelHqChangelog(this.installedRelease, shared("pixel-hq.new-version"), shared("pixel-hq.updated"));
-    const entries = log?.entries ?? [];
-    return div().id("changelog").relative().size_full()
-      .children(box(t.raised, t.chrome, t.surface))
-      .child(v_flex().relative().size_full()
-        .child(h_flex().flex_none().items_center().justify_between().gap(16).px(24).py(18)
-          .border_b(1).border_color(t.raised).font_family("JetBrains Mono")
-          .child(v_flex().gap(6)
-            .child(div().font_bold().text_size(15).text_color(t.foreground).child("PIXEL HQ CHANGELOG"))
-            .child(div().font_bold().text_size(12).text_color(t.accent).child(log?.label ?? "Loading release notes…")))
-          .child(div().id("changelog-close").cursor_pointer().px(10).py(6).text_size(11).text_color(t.muted)
-            .hover(s => s.bg(t.hover)).on_click(() => closeOverlay(props()?.overlay)).child("CLOSE")))
-        .child(v_flex().id("changelog-entries").flex_1().min_h(0).overflow_y_scrollbar().items_center().p(24)
-          .child(v_flex().w_full().max_w(880).gap(16)
-            .when(Boolean(log && !entries.length), el =>
-              el.child(div().text_size(12).text_color(t.muted).child("No release notes published for this update.")))
-            .children(entries.map(({ version, notes }) =>
-              v_flex().flex_none().gap(10).p(16).border_1().border_color(t.raised)
-                .when(entries.length > 1, el => el.child(div().font_bold().text_size(12).text_color(t.accent).child(`v${version}`)))
-                .child(TextView.markdown(`release-notes-${version}`, notes || "No release notes published.").raw_html(false).scrollable(false))
-            )))));
+    return changelog(this, t);
   }
 
   // The paper pile on a desk: the first click arms it, the second (within 6 s) sends the agent /compact (which already summarizes).
@@ -1280,66 +695,11 @@ export default class Agents extends View {
   }
 
   async setupOpenCode(cx) {
-    this.lastSetupOpenCodeAttempt = Date.now();
-    if (this.isBusy(/opencode/)) {
-      this.pendingSetupOpenCode = true;
-      return;
-    }
-    const src = `${appHome()}/mods/company-agents/opencode-status.js`;
-    const had = localStorage.getItem("oc-plugin") ? "1" : "0";
-    // Exit codes: 0 added, 3 no OpenCode folder, 4 nothing to do, 5 updated to this mod's newer version of its own plugin.
-    // Never touches a file that is not this plugin, and respects a plugin the person deleted.
-    const sh = 'D="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"; [ -d "$D" ] || exit 3; T="$D/plugins/opencode-status.js"; '
-      + 'if [ -e "$T" ]; then grep -q PixelHqStatus "$T" || exit 4; '
-      + '[ "$(grep -o "pixel-hq-plugin v[0-9]*" "$T" | head -1)" = "$(grep -o "pixel-hq-plugin v[0-9]*" "$1" | head -1)" ] && exit 4; '
-      + 'cp "$1" "$T" || exit 1; exit 5; fi; [ "$2" = 1 ] && exit 4; mkdir -p "$D/plugins" || exit 1; cp "$1" "$T" || exit 1';
-    const ps = "param($src, $had); $c = if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { Join-Path $env:USERPROFILE '.config' }; $d = Join-Path $c 'opencode'; "
-      + "if (-not (Test-Path -LiteralPath $d)) { exit 3 }; $p = Join-Path $d 'plugins'; $t = Join-Path $p 'opencode-status.js'; "
-      + "if (Test-Path -LiteralPath $t) { $cur = Get-Content -Raw -LiteralPath $t; if ($cur -notmatch 'PixelHqStatus') { exit 4 }; "
-      + "$a = [regex]::Match($cur, 'pixel-hq-plugin v\\d+').Value; $b = [regex]::Match((Get-Content -Raw -LiteralPath $src), 'pixel-hq-plugin v\\d+').Value; "
-      + "if ($a -eq $b) { exit 4 }; Copy-Item -LiteralPath $src -Destination $t -Force -ErrorAction Stop; exit 5 }; "
-      + "if ($had -eq '1') { exit 4 }; New-Item -ItemType Directory -Force -Path $p | Out-Null; Copy-Item -LiteralPath $src -Destination $t -ErrorAction Stop";
-    const r = await (window()?.platform === "windows"
-      ? exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", `& { ${ps} } '${src.replace(/'/g, "''")}' '${had}'`])
-      : exec("sh", ["-c", sh, "sh", src, had])).catch(() => null);
-    if (!r || ![0, 4, 5].includes(r.code)) {
-      if (r && r.code !== 3) this.pendingSetupOpenCode = true;
-      return;
-    }
-    this.pendingSetupOpenCode = false;
-    localStorage.setItem("oc-plugin", "1");
-    if (r.code === 0) { this.notice = "OpenCode plugin added · restart OpenCode to see it here"; cx.notify(); }
-    if (r.code === 5) { this.notice = "OpenCode plugin updated · restart OpenCode to apply"; cx.notify(); }
+    return setupOpenCode(this, cx);
   }
 
   async setupOpenCodeHp(cx) {
-    if (this.isBusy(/opencode/)) {
-      this.pendingSetupOpenCode = true;
-      return;
-    }
-    const src = `${appHome()}/mods/company-agents/opencode-hp`;
-    const had = localStorage.getItem("oc-hp-plugin") ? "1" : "0";
-    // Exit codes mirror setupOpenCode: 0 added, 3 no OpenCode folder, 4 nothing to do, 5 updated to a newer version of this plugin.
-    const sh = 'SRC="$1"; D="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"; [ -d "$D" ] || exit 3; T="$D/plugins/pixel-hq-hp"; '
-      + 'if [ -d "$T" ]; then grep -q "pixel-hq-opencode-hp" "$T/tui.tsx" 2>/dev/null || exit 4; '
-      + '[ "$(grep -o "pixel-hq-opencode-hp v[0-9]*" "$T/tui.tsx" | head -1)" = "$(grep -o "pixel-hq-opencode-hp v[0-9]*" "$SRC/tui.tsx" | head -1)" ] && exit 4; '
-      + 'rm -rf "$T" && cp -r "$SRC" "$T" || exit 1; exit 5; fi; [ "$2" = 1 ] && exit 4; mkdir -p "$D/plugins" || exit 1; cp -r "$SRC" "$T" || exit 1';
-    const ps = "param($src, $had); $c = if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { Join-Path $env:USERPROFILE '.config' }; $d = Join-Path $c 'opencode'; "
-      + "if (-not (Test-Path -LiteralPath $d)) { exit 3 }; $p = Join-Path $d 'plugins'; $t = Join-Path $p 'pixel-hq-hp'; "
-      + "if (Test-Path -LiteralPath $t) { $cur = Get-Content -Raw -LiteralPath (Join-Path $t 'tui.tsx') -ErrorAction Stop; if ($cur -notmatch 'pixel-hq-opencode-hp') { exit 4 }; "
-      + "$a = [regex]::Match($cur, 'pixel-hq-opencode-hp v\\d+').Value; $b = [regex]::Match((Get-Content -Raw -LiteralPath (Join-Path $src 'tui.tsx')), 'pixel-hq-opencode-hp v\\d+').Value; "
-      + "if ($a -eq $b) { exit 4 }; Remove-Item -LiteralPath $t -Recurse -Force; Copy-Item -Recurse -LiteralPath $src -Destination $t -ErrorAction Stop; exit 5 }; "
-      + "if ($had -eq '1') { exit 4 }; New-Item -ItemType Directory -Force -Path $p | Out-Null; Copy-Item -Recurse -LiteralPath $src -Destination $t -ErrorAction Stop";
-    const r = await (window()?.platform === "windows"
-      ? exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", `& { ${ps} } '${src.replace(/'/g, "''")}' '${had}'`])
-      : exec("sh", ["-c", sh, "sh", src, had])).catch(() => null);
-    if (!r || ![0, 4, 5].includes(r.code)) {
-      if (r && r.code !== 3) this.pendingSetupOpenCode = true;
-      return;
-    }
-    localStorage.setItem("oc-hp-plugin", "1");
-    if (r.code === 0) { this.notice = "OpenCode HP plugin added"; cx.notify(); }
-    if (r.code === 5) { this.notice = "OpenCode HP plugin updated"; cx.notify(); }
+    return setupOpenCodeHp(this, cx);
   }
 
   // Hermes loads user plugins from <home>/plugins and runs only the ones listed in that home's config.yaml, per home: ~/.hermes and
@@ -1349,206 +709,26 @@ export default class Agents extends View {
   // in terminal.client_env_passthrough, once, so `hermes --tui` sessions (run by a shared host with no terminal) know their terminal.
   // The steps are in hermes-setup.sh. Unix only; Hermes reads all of it on its next start.
   async setupHermes(cx) {
-    if (checking() || window()?.platform === "windows") return; // a check must not touch ~/.hermes
-    const dir = `${appHome()}/mods/company-agents`;
-    const r = await exec("sh", [`${dir}/hermes-setup.sh`, `${dir}/hermes-status`], { timeout: 300000 }).catch(() => null);
-    if (!r || r.code !== 0) return; // no Hermes here: nothing to do
-    const [added, updated, , tui] = r.stdout.trim().split(/\s+/).map((n) => parseInt(n, 10) || 0);
-    if (added) { this.notice = `Hermes status plugin added${added > 1 ? ` to ${added} homes` : ""} · restart Hermes to get a desk`; cx.notify(); }
-    else if (updated || tui) { this.notice = "Hermes status plugin updated · restart Hermes, and `hermes gateway restart` for the TUI"; cx.notify(); }
+    return setupHermes(this, cx);
   }
 
   // `hermes --tui` runs its agent in a background host, so nothing reports until the first message. Give such a terminal its desk
   // at launch: hermes-announce.sh writes `idle` to the tty of a live local terminal whose foreground program is Hermes and that has
   // no status yet. Each terminal is tried at most every 30 s; never one on another machine.
   announceHermes(cx) {
-    if (checking() || window()?.platform === "windows") return;
-    const now = Date.now();
-    this.hermesTried ??= new Map();
-    const due = terminals().filter((t) => {
-      if (t.state !== "live" || t.status || String(t.address).includes("/")) return false;
-      // The process name, not argv: `vim ~/.hermes/config.yaml` must not get a desk.
-      return t.foreground?.name === "hermes" && now - (this.hermesTried.get(t.address) ?? 0) > 30000;
-    });
-    if (!due.length) return;
-    for (const t of due) this.hermesTried.set(t.address, now);
-    const script = `${appHome()}/mods/company-agents/hermes-announce.sh`;
-    cx.spawn(async () => { await exec("sh", [script, ...due.map((t) => String(t.address))], { timeout: 15000 }).catch(() => null); });
+    return announceHermes(this, cx);
   }
 
   async setupClaude(cx) {
-    this.lastSetupClaudeAttempt = Date.now();
-    if (this.isBusy(/claude/)) {
-      this.pendingSetupClaude = true;
-      return;
-    }
-    const src = `${appHome()}/mods/company-agents/claude-statusline.sh`;
-    const sh = 'SRC="$1"; D="$HOME/.claude"; [ -d "$D" ] || exit 3; T="$D/pixel-hq-statusline.sh"; '
-      + 'cp "$SRC" "$T" && chmod +x "$T" || exit 1; '
-      + 'python3 -c \'import json, os, sys, time\np = os.path.expanduser("~/.claude/settings.json")\n'
-      + 'cmd = "sh " + os.path.expanduser("~/.claude/pixel-hq-statusline.sh")\n'
-      + 'd = None\n'
-      + 'if os.path.exists(p):\n'
-      + '  for _ in range(5):\n'
-      + '    try:\n'
-      + '      with open(p, "r", encoding="utf-8") as f: d = json.load(f)\n'
-      + '      break\n'
-      + '    except Exception: time.sleep(0.2)\n'
-      + '  if d is None: sys.exit(1)\n'
-      + 'else: d = {}\n'
-      + 'cur = d.get("statusLine")\n'
-      + 'cur_cmd = cur.get("command") if isinstance(cur, dict) else str(cur or "")\n'
-      + 'if cur_cmd == cmd: sys.exit(0)\n'
-      + 'if not cur or "pixel-hq" in cur_cmd or "claude-statusline" in cur_cmd:\n'
-      + '  d["statusLine"] = {"type": "command", "command": cmd}\n'
-      + '  tmp = f"{p}.tmp.{os.getpid()}"\n'
-      + '  try:\n'
-      + '    with open(tmp, "w", encoding="utf-8") as f:\n'
-      + '      json.dump(d, f, indent=2, ensure_ascii=False); f.write("\\n"); f.flush(); os.fsync(f.fileno())\n'
-      + '    os.replace(tmp, p)\n'
-      + '  except Exception:\n'
-      + '    if os.path.exists(tmp):\n'
-      + '      try: os.remove(tmp) \n'
-      + '      except Exception: pass\n'
-      + '    sys.exit(1)\n'
-      + 'sys.exit(0)\' 2>/dev/null || exit 1; exit 0';
-    const ps = "param($src); $d = Join-Path $env:USERPROFILE '.claude'; if (-not (Test-Path -LiteralPath $d)) { exit 3 }; "
-      + "$t = Join-Path $d 'pixel-hq-statusline.sh'; Copy-Item -LiteralPath $src -Destination $t -Force; "
-      + "$cfg = Join-Path $d 'settings.json'; $cmd = 'sh ' + ($t -replace '\\\\', '/'); "
-      + "$obj = $null; "
-      + "if (Test-Path -LiteralPath $cfg) { "
-      + "  for ($i = 0; $i -lt 5; $i++) { "
-      + "    try { $raw = Get-Content -Raw -LiteralPath $cfg -ErrorAction Stop; "
-      + "      $obj = if ($raw.Trim().Length -gt 0) { $raw | ConvertFrom-Json -ErrorAction Stop } else { [pscustomobject]@{} }; break; "
-      + "    } catch { Start-Sleep -Milliseconds 200 } "
-      + "  }; if ($null -eq $obj) { exit 1 } "
-      + "} else { $obj = [pscustomobject]@{} }; "
-      + "$cur = if ($obj.statusLine) { $obj.statusLine.command } else { '' }; "
-      + "if ($cur -eq $cmd) { exit 0 }; "
-      + "if (-not $cur -or $cur -match 'pixel-hq' -or $cur -match 'claude-statusline') { "
-      + "  if (-not $obj.statusLine) { $obj | Add-Member -NotePropertyName statusLine -NotePropertyValue ([pscustomobject]@{ type='command'; command=$cmd }) } else { $obj.statusLine.command = $cmd }; "
-      + "  $tmp = \"$cfg.tmp.$PID\"; $json = $obj | ConvertTo-Json -Depth 10; "
-      + "  for ($i = 0; $i -lt 5; $i++) { "
-      + "    try { [System.IO.File]::WriteAllText($tmp, $json, [System.Text.Encoding]::UTF8); Move-Item -LiteralPath $tmp -Destination $cfg -Force -ErrorAction Stop; break } "
-      + "    catch { Start-Sleep -Milliseconds 200 } "
-      + "  } "
-      + "}";
-    const machines = [undefined, ...new Set(spaces().map((s) => s.machine).filter(Boolean))];
-    let ok = true;
-    for (const on of machines) {
-      const isWin = !on && window()?.platform === "windows";
-      let r;
-      if (isWin) {
-        r = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", `& { ${ps} } '${src.replace(/'/g, "''")}'`]).catch(() => null);
-      } else {
-        r = await exec("sh", ["-c", sh, "sh", src], { on, timeout: 8000 }).catch(() => null);
-      }
-      if (r && r.code !== 0 && r.code !== 3) ok = false;
-      else if (!r) ok = false;
-    }
-    this.pendingSetupClaude = !ok;
+    return setupClaude(this, cx);
   }
 
   async setupAntigravity(cx) {
-    this.lastSetupAntigravityAttempt = Date.now();
-    if (this.isBusy(/antigravity|agy/)) {
-      this.pendingSetupAntigravity = true;
-      return;
-    }
-    const src = `${appHome()}/mods/company-agents/claude-statusline.sh`;
-    const sh = 'SRC="$1"; D="$HOME/.gemini/antigravity-cli"; [ -d "$D" ] || exit 3; T="$D/pixel-hq-statusline.sh"; '
-      + 'cp "$SRC" "$T" && chmod +x "$T" || exit 1; '
-      + 'python3 -c \'import json, os, sys, time\np = os.path.expanduser("~/.gemini/antigravity-cli/settings.json")\n'
-      + 'cmd = "sh " + os.path.expanduser("~/.gemini/antigravity-cli/pixel-hq-statusline.sh")\n'
-      + 'd = None\n'
-      + 'if os.path.exists(p):\n'
-      + '  for _ in range(5):\n'
-      + '    try:\n'
-      + '      with open(p, "r", encoding="utf-8") as f: d = json.load(f)\n'
-      + '      break\n'
-      + '    except Exception: time.sleep(0.2)\n'
-      + '  if d is None: sys.exit(1)\n'
-      + 'else: d = {}\n'
-      + 'cur = d.get("statusLine")\n'
-      + 'cur_cmd = cur.get("command") if isinstance(cur, dict) else str(cur or "")\n'
-      + 'cur_en = cur.get("enabled", True) if isinstance(cur, dict) else True\n'
-      + 'if cur_cmd == cmd and cur_en is True: sys.exit(0)\n'
-      + 'if not cur or "pixel-hq" in cur_cmd or "statusline-probe" in cur_cmd or "claude-statusline" in cur_cmd:\n'
-      + '  d["statusLine"] = {"type": "command", "command": cmd, "enabled": True}\n'
-      + '  tmp = f"{p}.tmp.{os.getpid()}"\n'
-      + '  try:\n'
-      + '    with open(tmp, "w", encoding="utf-8") as f:\n'
-      + '      json.dump(d, f, indent=2, ensure_ascii=False); f.write("\\n"); f.flush(); os.fsync(f.fileno())\n'
-      + '    os.replace(tmp, p)\n'
-      + '  except Exception:\n'
-      + '    if os.path.exists(tmp):\n'
-      + '      try: os.remove(tmp) \n'
-      + '      except Exception: pass\n'
-      + '    sys.exit(1)\n'
-      + 'sys.exit(0)\' 2>/dev/null || exit 1; exit 0';
-    const ps = "param($src); $d = Join-Path $env:USERPROFILE '.gemini\\antigravity-cli'; if (-not (Test-Path -LiteralPath $d)) { exit 3 }; "
-      + "$t = Join-Path $d 'pixel-hq-statusline.sh'; Copy-Item -LiteralPath $src -Destination $t -Force; "
-      + "$cfg = Join-Path $d 'settings.json'; $cmd = 'sh ' + ($t -replace '\\\\', '/'); "
-      + "$obj = $null; "
-      + "if (Test-Path -LiteralPath $cfg) { "
-      + "  for ($i = 0; $i -lt 5; $i++) { "
-      + "    try { $raw = Get-Content -Raw -LiteralPath $cfg -ErrorAction Stop; "
-      + "      $obj = if ($raw.Trim().Length -gt 0) { $raw | ConvertFrom-Json -ErrorAction Stop } else { [pscustomobject]@{} }; break; "
-      + "    } catch { Start-Sleep -Milliseconds 200 } "
-      + "  }; if ($null -eq $obj) { exit 1 } "
-      + "} else { $obj = [pscustomobject]@{} }; "
-      + "$cur = if ($obj.statusLine) { $obj.statusLine.command } else { '' }; "
-      + "$en = if ($obj.statusLine -and ($obj.statusLine | Get-Member -Name enabled)) { $obj.statusLine.enabled } else { $true }; "
-      + "if ($cur -eq $cmd -and $en -eq $true) { exit 0 }; "
-      + "if (-not $cur -or $cur -match 'pixel-hq' -or $cur -match 'claude-statusline' -or $cur -match 'statusline-probe') { "
-      + "  if (-not $obj.statusLine) { $obj | Add-Member -NotePropertyName statusLine -NotePropertyValue ([pscustomobject]@{ type='command'; command=$cmd; enabled=$true }) } else { $obj.statusLine.command = $cmd; $obj.statusLine.enabled = $true }; "
-      + "  $tmp = \"$cfg.tmp.$PID\"; $json = $obj | ConvertTo-Json -Depth 10; "
-      + "  for ($i = 0; $i -lt 5; $i++) { "
-      + "    try { [System.IO.File]::WriteAllText($tmp, $json, [System.Text.Encoding]::UTF8); Move-Item -LiteralPath $tmp -Destination $cfg -Force -ErrorAction Stop; break } "
-      + "    catch { Start-Sleep -Milliseconds 200 } "
-      + "  } "
-      + "}";
-    const machines = [undefined, ...new Set(spaces().map((s) => s.machine).filter(Boolean))];
-    let ok = true;
-    for (const on of machines) {
-      const isWin = !on && window()?.platform === "windows";
-      let r;
-      if (isWin) {
-        r = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", `& { ${ps} } '${src.replace(/'/g, "''")}'`]).catch(() => null);
-      } else {
-        r = await exec("sh", ["-c", sh, "sh", src], { on, timeout: 8000 }).catch(() => null);
-      }
-      if (r && r.code !== 0 && r.code !== 3) ok = false;
-      else if (!r) ok = false;
-    }
-    this.pendingSetupAntigravity = !ok;
+    return setupAntigravity(this, cx);
   }
 
   async setupCodex(cx) {
-    this.lastSetupCodexAttempt = Date.now();
-    if (this.isBusy(/codex/)) {
-      this.pendingSetupCodex = true;
-      return;
-    }
-    const src = `${appHome()}/mods/company-agents/codex-vitals.py`;
-    const sh = 'SRC="$1"; D="$HOME/.codex"; [ -d "$D" ] || exit 3; T="$D/pixel-hq-vitals.py"; '
-      + 'cp "$SRC" "$T" && chmod +x "$T" || exit 1; exit 0';
-    const ps = "param($src); $d = Join-Path $env:USERPROFILE '.codex'; if (-not (Test-Path -LiteralPath $d)) { exit 3 }; "
-      + "$t = Join-Path $d 'pixel-hq-vitals.py'; Copy-Item -LiteralPath $src -Destination $t -Force -ErrorAction Stop";
-    const machines = [undefined, ...new Set(spaces().map((s) => s.machine).filter(Boolean))];
-    let ok = true;
-    for (const on of machines) {
-      const isWin = !on && window()?.platform === "windows";
-      let r;
-      if (isWin) {
-        r = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", `& { ${ps} } '${src.replace(/'/g, "''")}'`]).catch(() => null);
-      } else {
-        r = await exec("sh", ["-c", sh, "sh", src], { on, timeout: 8000 }).catch(() => null);
-      }
-      if (r && r.code !== 0 && r.code !== 3) ok = false;
-      else if (!r) ok = false;
-    }
-    this.pendingSetupCodex = !ok;
+    return setupCodex(this, cx);
   }
 
   pollSessions(cx) {
@@ -1602,7 +782,10 @@ export default class Agents extends View {
     const sort = sortOf();
     let list = agents();
     const everyone = list;
-    const blockedAll = list.filter((a) => a.status === "blocked");
+    const all = terminals();
+    const placed = new Set(everyone.map((a) => a.address));
+    const blockedAll = [...list.filter((a) => a.status === "blocked"), ...blockedSubAgents(all, everyone)];
+    const liveSubs = all.filter((k) => k.state === "live" && Boolean(k.parent) && !placed.has(k.address));
     let settleDirty = false;
     for (const a of list) if ((a.status === "working" || a.status === "blocked") && this.settled.delete(a.address)) settleDirty = true;
     const live = new Set(list.map((a) => a.address));
@@ -1613,17 +796,15 @@ export default class Agents extends View {
     for (const a of list) if (this.settled.has(a.address)) settledBySpace.set(a.space, (settledBySpace.get(a.space) ?? 0) + 1);
     list = list.filter((a) => !this.settled.has(a.address));
     this.listed = new Map(list.map((a) => [a.address, a.status]));
-    const all = terminals();
     this.migratePins(all);
     const shown = focused()?.agent;
     const now = Date.now();
-    this.track(list, now, cx);
+    this.track(list, now, cx, liveSubs);
     this.watch(list, now);
     this.hold(list);
-    // A kept sub-agent (one with a pane) is in agents() too: where a tree shows
-    // it, it gets no row of its own, unless it's pinned.
-    const nested = new Set(collapsed ? [] : list.flatMap((a) => this.tree(all, a.address).map((s) => s.t.address)));
-    list = list.filter((a) => a.pinned || !nested.has(a.address));
+    const activityOf = activityAll(all, placed);
+    // Kept sub-agents keep their own desk in the office view; parking one (`Send back`)
+    // drops it from `agents()` so it returns to its parent's desk as an intern.
     // Each floor is its own office: only the agents of the shown space sit here,
     // unless the user toggles All Spaces in the header or the layout passes { "allSpaces": true }.
     const allSpacesPref = shared("pixel-hq.allSpaces");
@@ -1635,7 +816,7 @@ export default class Agents extends View {
     const tabCounts = new Map();
     for (const a of list) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
     const byPriority = sort.id === "priority";
-    const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...this.tree(all, a.address).map((s) => RANK[kidStatus(s.t, this.listed)] ?? 0))]));
+    const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...(activityOf.get(a.address)?.interns ?? []).filter((it) => Boolean(it.address)).map((it) => RANK[it.status] ?? 0))]));
     const rankOf = (a) => urgency.get(a.address);
     if (byPriority) list = [...list].sort((x, y) => rankOf(y) - rankOf(x) || this.since(y) - this.since(x) || y.seq - x.seq);
     const pinned = list.filter((a) => a.pinned);
@@ -1647,7 +828,7 @@ export default class Agents extends View {
       const subs = collapsed ? [] : this.tree(all, a.address);
       const r = row(a, i, subs);
       if (this.folded.has(a.address)) return [r];
-      return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority, a.space_name))];
+      return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority, a.space_name, a.address))];
     };
 
     // The fold chevron; folded, the count too, colored by the most urgent one.
@@ -1700,7 +881,7 @@ export default class Agents extends View {
       const labels = k.labels ?? {};
       const prog = progOf(k).toLowerCase();
       const isClaude = /claude/.test(prog);
-      const isAgy = /antigravity|agy/.test(prog);
+      const isAgy = prog === "antigravity";
       const isCodex = /codex/.test(prog);
       const own = isClaude ? labels["claude.context"] ?? labels["agent.context"] : (isAgy ? labels["agy.context"] ?? labels["agent.context"] : (isCodex ? labels["codex.context"] ?? labels["agent.context"] : labels["agent.context"]));
       const model = isClaude ? (labels["claude.model"] || labels["agent.model"] || null) : (labels["agent.model"] || labels["agy.model"] || labels["codex.model"] || null);
@@ -1714,7 +895,6 @@ export default class Agents extends View {
         effort: (isClaude ? labels["claude.effort"] || labels["agent.effort"] : labels["agent.effort"]) || null,
       }]];
     }));
-    const activityOf = activityAll(all);
     for (const [addr, c] of this.ctxRead) {
       const prev = contextOf.get(addr);
       contextOf.set(addr, {
@@ -1726,7 +906,7 @@ export default class Agents extends View {
     }
 
     const row = (a, i, subs = []) => {
-      const pic = figureFor(a.space_name, a.status, 45, this.waitOf(a.address, a.status, now), speciesOf(progOf(a), tabNameOf(a)));
+      const pic = figureFor(a.space_name, a.status, 45, this.waitOf(a.address, a.status, now), castSpecies(a.address, progOf(a)));
       const more = detail.get(a.address);
       // An agent on another machine (`vps/t7`) says which.
       const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
@@ -1879,7 +1059,7 @@ export default class Agents extends View {
       } else { this.gridDrop?.(d.addr); localStorage.setItem("petpos", JSON.stringify(this.petpos)); }
       cx.notify();
     };
-    const ROLES = (a) => ((shared("pixel-hq.names") ?? {})[a.pane]?.role ?? agentOf(a.program?.key, tabNameOf(a))?.role ?? "").toLowerCase();
+    const ROLES = (a) => ((shared("pixel-hq.names") ?? {})[a.pane]?.role ?? agentOf(a.program?.key)?.role ?? "").toLowerCase();
     const STATE = { working: "typing working busy", idle: "idle break coffee snooze urge sleeping", done: "shipped done finished", blocked: "needs you blocked waiting" };
     const q = this.query.trim().toLowerCase();
     const hitOf = (a) => !q || q.split(/\s+/).every((w) => [detail.get(a.address), a.space_name, label(a), a.program?.name, ROLES(a), STATE[a.status]].join(" ").toLowerCase().includes(w));
@@ -1992,7 +1172,7 @@ export default class Agents extends View {
           .left(away ? dx : 0).top(away ? dy : 0)
           // Glide out and back, but not while it is being dragged, so it follows the pointer exactly.
           .when(this.drag?.addr !== a.address, (el) => el.transition("left", 800).transition("top", 800))
-          .child(figureFor(a.space_name, isNudged ? "done" : a.status, PET, unseen, speciesOf(progOf(a), tabNameOf(a)), pace)))
+          .child(figureFor(a.space_name, isNudged ? "done" : a.status, PET, unseen, castSpecies(a.address, progOf(a)), pace)))
         // Shipped: pixel confetti rains over the desk until someone looks at it.
         .when(a.status === "done", (el) => el.children([["#f9e2af", 0.10, 900], ["#f38ba8", 0.22, 1300], ["#a6e3a1", 0.34, 1000], ["#89b4fa", 0.46, 1500], ["#cba6f7", 0.58, 1100], ["#fab387", 0.70, 1400], ["#94e2d5", 0.82, 950]]
           .map(([c, fx0, p], j) => div().absolute().left(petW * fx0).top(-20).w(4).h(4).bg(c).loop("top", { from: -22 - (j % 3) * 6, to: PET * 0.55, period: p, easing: "linear" }))))
@@ -2039,12 +1219,47 @@ export default class Agents extends View {
         })
         // Interns in front of the desk, one tiny pet per running sub-agent (three at most, then "+N").
         .when(act.interns.length > 0, (el) => {
-          const ih = Math.max(12, Math.round(PET * 0.38)), iw = duckWidth(ih), step = Math.round(iw * 0.62);
-          const top = PET * 0.84 + kk(22) - ih, shown = act.interns.slice(0, 3), extra = act.interns.length - shown.length;
+          const ih = Math.max(12, Math.round(PET * 0.38)), iw = duckWidth(ih);
+          // duckMood reserves the left (2 * DUCK_CENTER - 1) share for props; align bodies from the desk's
+          // left edge and place hitboxes only over each body so adjacent sprites never overlap or wrap "+N".
+          const roomW = Math.round((2 * DUCK_CENTER - 1) * iw), bodyW = iw - roomW, step = bodyW, baseX = kk(2) - roomW;
+          const top = PET * 0.84 + kk(22) - ih, badgeH = Math.min(ih, Math.max(12, kk(13))), shown = act.interns.slice(0, 3), extra = act.interns.length - shown.length;
           return el
-            .children(shown.map((it, j) => div().absolute().left(kk(2) + j * step).top(top).child(duckMood(mood(it.status, 0), ih, { species: it.species }))))
-            .when(extra > 0, (e2) => e2.child(div().absolute().left(kk(2) + shown.length * step + Math.round(iw * 0.45)).top(top + Math.round(ih * 0.3)).px(3).rounded(3)
-              .bg("#0f111acc").text_size(Math.max(8, kk(9))).text_color("#cdd6f4").child(`+${extra}`)));
+            .children(shown.map((it, j) => div().absolute().left(baseX + j * step).top(top).child(duckMood(mood(it.status, 0), ih, { species: it.species }))))
+            .children(shown.flatMap((it, j) => it.address ? [div()
+              .id(`intern-${a.address}-${it.address}`)
+              .absolute()
+              .left(baseX + j * step + roomW)
+              .top(top)
+              .w(bodyW)
+              .h(ih)
+              .border_b(1)
+              .border_color("#00000000")
+              .hover((s) => s.border_color("#89b4fa"))
+              .cursor_pointer()
+              .tooltip(`${it.name} · ${it.status} · click to peek`)
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => { cx.stop_propagation(); this.peek(it.address); })] : []))
+            .when(extra > 0, (e2) => e2.child(div()
+              .id(`intern-more-${a.address}`)
+              .absolute()
+              .left(baseX + shown.length * step + roomW + 2)
+              .top(top + Math.round((ih - badgeH) / 2))
+              .h(badgeH)
+              .px(3)
+              .flex()
+              .items_center()
+              .rounded(3)
+              .whitespace_nowrap()
+              .bg("#0f111acc")
+              .hover((s) => s.bg("#313244"))
+              .cursor_pointer()
+              .tooltip(`${act.interns.length} sub-agents · click to view all`)
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => { cx.stop_propagation(); this.openWorkload(); })
+              .text_size(Math.max(8, kk(9)))
+              .text_color("#cdd6f4")
+              .child(`+${extra}`)));
         })
         // Papers pile up on the desk as the agent's context fills: one sheet per 10%, the top ones turn pink past 80%.
         .when(Boolean(ctxPct != null && ctxPct >= 5), (el) => {
@@ -2128,13 +1343,13 @@ export default class Agents extends View {
       board: {
         events: this.events ?? [],
         workMs: todayNow.workMs,
-        blocked: blockedAll.map((a) => String(a.space_name || a.program?.name || "").toUpperCase()),
+        blocked: blockedAll.map((a) => String(a.isSub ? (a.name || a.space_name || a.program?.name || "") : (a.space_name || a.program?.name || "")).toUpperCase()),
         // Fuel: the lowest usage window left across agents that report one (Claude Code's 5-hour window, Antigravity, Codex).
         fuel: all.flatMap((k) => {
           const q = contextOf.get(k.address)?.quota;
           if (q == null || k.state !== "live") return [];
           const fam = progOf(k).toLowerCase(), reset = Number(k.labels?.["claude.quota_reset"]);
-          return [{ q, who: /claude/.test(fam) ? "CLAUDE" : /codex/.test(fam) ? "CODEX" : /agy|antigravity/.test(fam) ? "AGY" : fam.toUpperCase(), reset: reset > 0 ? reset * 1000 : null }];
+          return [{ q, who: /claude/.test(fam) ? "CLAUDE" : /codex/.test(fam) ? "CODEX" : fam === "antigravity" ? "AGY" : fam.toUpperCase(), reset: reset > 0 ? reset * 1000 : null }];
         }).sort((x, y) => x.q - y.q),
         hot: everyone.flatMap((a) => { const p = contextOf.get(a.address)?.pct; return p != null && p >= 80 ? [{ who: String(a.space_name || a.program?.name || "").toUpperCase(), p, addr: a.address }] : []; })
           .sort((x, y) => y.p - x.p),
@@ -2241,6 +1456,7 @@ export default class Agents extends View {
         ));
     };
 
+    const linkedSessions = collapsed ? null : this.linkedSessions?.render(cx, t);
     return v_flex()
       .id("farm-root")
       .size_full()
@@ -2249,6 +1465,7 @@ export default class Agents extends View {
       .border_t(1)
       .border_color(t.border)
       .text_size(13)
+      .when(Boolean(linkedSessions), (el) => el.child(linkedSessions))
       .when(!collapsed, (el) =>
         el.child(div().px(10).pt(10).pb(2).flex_none().child(
           div().relative().h(30).w_full().child(div().absolute().left(2).right(2).bottom(-2).h(2).bg("#11111b"))

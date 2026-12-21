@@ -7,8 +7,9 @@ import time
 import shutil
 import tempfile
 import subprocess
+from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PLAYER_PY = os.path.join(SCRIPT_DIR, "../mods/company-music/player.py")
@@ -73,12 +74,16 @@ def test_3_cache_and_file_permissions():
 
 def test_4_strict_pid_verification():
     print("=== Test 4: Strict PID Verification ===")
+    if not sys.platform.startswith("linux"):
+        print("SKIP: Linux executable matching; macOS ownership is covered by Test 18")
+        return
     with tempfile.TemporaryDirectory() as td:
         assert player.is_valid_player_proc(0) is False
         assert player.is_valid_player_proc(-1) is False
 
-        spoof_proc = subprocess.Popen(["sleep", "10", "ffplay", "mpv"])
+        spoof_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "ffplay", "mpv"])
         try:
+            assert spoof_proc.poll() is None
             assert player.is_valid_player_proc(spoof_proc.pid) is False
         finally:
             spoof_proc.terminate()
@@ -100,22 +105,27 @@ def test_4_strict_pid_verification():
             p.wait()
     print("PASS: Test 4 - Strict PID verification rejects impostor processes")
 
+@contextmanager
+def mock_player_process():
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        # The lifecycle tests own this child directly, without a real ffplay or mpv.
+        with patch.object(player, "is_current_player", side_effect=lambda state: state.get("pid") == proc.pid and proc.poll() is None):
+            yield proc
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
 def test_5_pause_and_resume_lifecycle():
     print("=== Test 5: Pause and Resume Lifecycle ===")
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory() as td, mock_player_process() as p:
         orig_cache = player.CACHE_DIR
         orig_state = player.STATE_FILE
         player.CACHE_DIR = td
         player.STATE_FILE = os.path.join(td, "state.json")
 
-        mock_bin = os.path.join(td, "ffplay")
-        with open(mock_bin, "w") as f:
-            f.write("#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n")
-        os.chmod(mock_bin, 0o755)
-
-        p = subprocess.Popen([mock_bin], start_new_session=True if sys.platform != "win32" else False)
         try:
-            time.sleep(0.1)
             st = {"pid": p.pid, "startTime": int(time.time()), "url": "https://example.com/stream.mp3", "title": "Test", "status": "playing", "playing": True, "source": "direct"}
             player.write_state(st)
 
@@ -127,43 +137,30 @@ def test_5_pause_and_resume_lifecycle():
             assert resumed["status"] == "playing"
             assert resumed["playing"] is True
         finally:
-            p.kill()
-            p.wait()
             player.CACHE_DIR = orig_cache
             player.STATE_FILE = orig_state
     print("PASS: Test 5 - Pause and Resume lifecycle transitions verified")
 
 def test_6_stop_while_paused_and_cleanup():
     print("=== Test 6: Stop While Paused and Cleanup ===")
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory() as td, mock_player_process() as p:
         orig_cache = player.CACHE_DIR
         orig_state = player.STATE_FILE
         player.CACHE_DIR = td
         player.STATE_FILE = os.path.join(td, "state.json")
 
-        mock_bin = os.path.join(td, "ffplay")
-        with open(mock_bin, "w") as f:
-            f.write("#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n")
-        os.chmod(mock_bin, 0o755)
-
-        p = subprocess.Popen([mock_bin], start_new_session=True if sys.platform != "win32" else False)
         try:
-            time.sleep(0.1)
             st = {"pid": p.pid, "startTime": int(time.time()), "url": "https://example.com/stream.mp3", "title": "Test", "status": "playing", "playing": True, "source": "direct"}
             player.write_state(st)
 
-            player.cmd_pause()
+            assert player.cmd_pause()["status"] == "paused"
             stopped = player.cmd_stop()
             assert stopped["status"] == "idle"
             assert stopped["playing"] is False
             assert not os.path.exists(player.STATE_FILE)
 
-            time.sleep(0.2)
-            assert player.is_valid_player_proc(p.pid) is False
+            p.wait(timeout=2)
         finally:
-            if p.poll() is None:
-                p.kill()
-                p.wait()
             player.CACHE_DIR = orig_cache
             player.STATE_FILE = orig_state
     print("PASS: Test 6 - Stop while paused safely resumes before termination")
@@ -180,13 +177,14 @@ def test_7_missing_dependency_reporting():
         try:
             os.environ["PATH"] = td
             os.environ["HOME"] = td
-            res_direct = player.cmd_play("https://somafm.com/groovesalad.mp3")
+            with patch.object(player, "find_player_bin", return_value=None):
+                res_direct = player.cmd_play("https://somafm.com/groovesalad.mp3")
             assert res_direct["status"] == "error"
             assert "Neither ffplay nor mpv found" in res_direct["error"]
 
             mock_ffplay = os.path.join(td, "ffplay")
             with open(mock_ffplay, "w") as f:
-                f.write("#!/bin/sh\nexit 0\n")
+                f.write("#!/bin/sh\necho ffplay version\n")
             os.chmod(mock_ffplay, 0o755)
 
             orig_find_ytdlp = player.find_ytdlp_bin
@@ -202,7 +200,18 @@ def test_7_missing_dependency_reporting():
             player.STATE_FILE = orig_state
             os.environ["PATH"] = orig_path
             os.environ["HOME"] = orig_home
-    print("PASS: Test 7 - Missing dependency guidance errors verified")
+    with patch.object(player.sys, "platform", "win32"), patch.object(player.shutil, "which", return_value=None), \
+         patch.object(player.os.path, "isfile", return_value=True), patch.object(player.os, "walk") as walk, \
+         patch.object(player, "run_cmd", return_value=SimpleNamespace(returncode=0, stdout=b"ffplay version")):
+        assert player.find_player_bin().endswith(r"WinGet\Links\ffplay.exe")
+        walk.assert_not_called()
+    with patch.object(player.sys, "platform", "win32"), patch.object(player.shutil, "which", return_value=None), \
+         patch.object(player.os.path, "isfile", side_effect=lambda path: "tools" in str(path)):
+        player_candidates = [c for c in player.player_candidates() if isinstance(c, str)]
+        assert any(c.endswith("ffplay.exe") and "tools" in c for c in player_candidates)
+        ytdlp_candidates = [c for c in player.ytdlp_candidates() if isinstance(c, str)]
+        assert any(c.endswith("yt-dlp.exe") and "tools" in c for c in ytdlp_candidates)
+    print("PASS: Test 7 - Missing dependency guidance, fast Windows player discovery, and Pixel HQ tools discovery verified")
 
 def test_8_next_prev_cycling():
     print("=== Test 8: Next and Previous Preset Cycling ===")
@@ -378,28 +387,24 @@ def test_10_recently_played_history():
 
 def test_11_playback_progress_counter():
     print("=== Test 11: Playback Progress Counter & Time Tracking ===")
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory() as td, mock_player_process() as p:
         orig_cache = player.CACHE_DIR
         orig_state = player.STATE_FILE
         player.CACHE_DIR = td
         player.STATE_FILE = os.path.join(td, "state.json")
 
-        mock_player = os.path.join(td, "ffplay")
-        with open(mock_player, "w") as f:
-            f.write("#!/bin/sh\nwhile true; do sleep 1; done\n")
-        os.chmod(mock_player, 0o755)
-
         orig_find_player = player.find_player_bin
         orig_extract = player.extract_stream_info
         orig_suspend = player.suspend_process
         orig_resume = player.resume_process
-        player.find_player_bin = lambda: mock_player
+        player.find_player_bin = lambda: "ffplay"
         player.extract_stream_info = lambda u: ("Mock Track", "https://stream", 300, None)
         player.suspend_process = lambda pid: True
         player.resume_process = lambda pid: True
 
         try:
-            play_res = player.cmd_play("https://www.youtube.com/watch?v=mock1")
+            with patch.object(player, "spawn_player_process", return_value=(p, None)):
+                play_res = player.cmd_play("https://www.youtube.com/watch?v=mock1")
             assert play_res["status"] == "playing"
             assert play_res["duration"] == 300
             assert play_res["elapsed"] == 0
@@ -534,7 +539,7 @@ def test_13_single_track_navigation_boundary():
         player.QUEUE_FILE = os.path.join(td, "queue.json")
         player.PREFETCH_PID_FILE = os.path.join(td, "prefetch.pid")
 
-        mock_player = os.path.join(td, "mock_player.sh")
+        mock_player = os.path.join(td, "ffplay")
         with open(mock_player, "w") as f:
             f.write("#!/bin/sh\nsleep 10\n")
         os.chmod(mock_player, 0o755)
@@ -664,6 +669,7 @@ def test_15_cookies_file_integration():
 
             player.extract_stream_info("https://www.youtube.com/watch?v=xyz")
             assert len(captured_commands) == 2
+            assert not any("player_client=" in arg for arg in captured_commands[0])
             assert "--cookies" in captured_commands[1]
             cookie_idx = captured_commands[1].index("--cookies")
             assert captured_commands[1][cookie_idx + 1] == cookies_path
@@ -733,7 +739,7 @@ def test_17_volume_during_playback():
 
     with (
         patch.object(player, "find_player_bin", return_value="ffplay"),
-        patch.object(player, "is_valid_player_proc", return_value=True),
+        patch.object(player, "is_current_player", side_effect=lambda current: bool(current.get("url"))),
         patch.object(player, "spawn_player_process", return_value=(SimpleNamespace(pid=2345), None)) as spawn,
         patch.object(player, "stop_process") as stop,
         patch.object(player, "suspend_process"),
@@ -1032,6 +1038,416 @@ def test_20_search_validation_errors_and_lock_isolation():
             player.set_cache_dir(orig_cache)
     print("PASS: Test 20 - Search validation, bot detection, cookies, and lock isolation verified")
 
+def test_21_macos_prefetch_worker_ownership():
+    print("=== Test 21: macOS Prefetch Worker Ownership ===")
+    script = os.path.abspath(player.__file__)
+    command = f"{sys.executable} {script} prefetch"
+    with (
+        patch.object(player.sys, "platform", "darwin"),
+        patch.object(player.os, "kill") as kill,
+        patch.object(player, "run_cmd") as run,
+        patch.object(player, "popen_cmd", return_value=SimpleNamespace(pid=4322)) as spawn,
+    ):
+        with open(player.PREFETCH_PID_FILE, "w", encoding="utf-8") as file:
+            file.write(str(os.getpid()))
+
+        run.return_value = SimpleNamespace(returncode=0, stdout=f"/bin/sleep 30 {command}\n")
+        player.launch_prefetch_worker()
+        kill.assert_not_called()
+        spawn.assert_called_once_with([sys.executable, os.path.abspath(player.__file__), "prefetch"],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                      stdin=subprocess.DEVNULL, start_new_session=True)
+        with open(player.PREFETCH_PID_FILE, encoding="utf-8") as file:
+            assert file.read() == "4322"
+
+        run.return_value.stdout = command + "\n"
+        player.launch_prefetch_worker()
+        assert spawn.call_count == 1
+        framework = os.path.realpath(os.path.join(sys.base_prefix, "Resources/Python.app/Contents/MacOS/Python"))
+        run.return_value.stdout = f"{framework} {script} prefetch\n"
+        player.kill_prefetch_worker()
+        kill.assert_called_once_with(4322, player.signal.SIGKILL)
+        assert not os.path.exists(player.PREFETCH_PID_FILE)
+    print("PASS: A stale prefetch PID is replaced and only a matching worker is killed")
+
+def test_22_linux_prefetch_worker_ownership():
+    print("=== Test 22: Linux Prefetch Worker Ownership ===")
+    command = os.fsencode(sys.executable) + b"\0" + os.fsencode(os.path.abspath(player.__file__)) + b"\0prefetch\0"
+    with patch.object(player.sys, "platform", "linux"), patch("builtins.open", mock_open(read_data=command)):
+        assert player.is_prefetch_worker(4321)
+    with patch.object(player.sys, "platform", "linux"), patch("builtins.open", mock_open(read_data=b"/bin/sleep\0" + command)):
+        assert not player.is_prefetch_worker(4321)
+    print("PASS: Linux prefetch verification matches the complete command line")
+
+def test_playback_failure_messages():
+    url = "https://www.youtube.com/watch?v=aaaaaaaaaaa"
+    with patch.object(player, "find_ytdlp_bin", return_value="fake-yt-dlp"), patch.object(player, "find_player_bin", return_value="ffplay"):
+        bad_format = SimpleNamespace(returncode=1, stdout="", stderr="ERROR: Requested format is not available")
+        with patch.object(player, "run_cmd", return_value=bad_format):
+            result = player.cmd_play(url)
+            assert result["status"] == "error"
+            assert "audio stream is unavailable" in result["error"]
+
+        timeout = subprocess.TimeoutExpired(["fake-yt-dlp", url], 22)
+        with patch.object(player, "run_cmd", side_effect=timeout):
+            result = player.cmd_play(url)
+            assert result["status"] == "error"
+            assert result["error"] == "Opening the audio stream took too long. Try again."
+
+    player.clear_queue()
+    state = {"pid": 1234, "url": url, "status": "playing", "playing": True, "duration": 3600, "startTime": int(time.time()) - 2}
+    player.write_state(state)
+    with patch.object(player, "is_current_player", return_value=False):
+        failed = player.cmd_status()
+        assert failed["status"] == "error"
+        assert failed["url"] == url and not failed["playing"]
+        assert "stopped unexpectedly" in failed["error"]
+        assert player.cmd_status() == failed
+        assert player.cmd_stop()["status"] == "idle"
+        player.write_state({**state, "startTime": int(time.time()) - 3600})
+        assert player.cmd_status()["status"] == "idle"
+    print("PASS: Format errors, timeouts, and unexpected stream exits are visible without treating natural completion as an error")
+
+def test_check_keeps_independent_dependency_results():
+    with tempfile.TemporaryDirectory() as temp:
+        with open(os.path.join(temp, "yt_dlp.py"), "w") as module:
+            module.write("raise RuntimeError('Incompatible optional package')\n")
+        with patch.dict(os.environ, {"PYTHONPATH": temp}), \
+             patch.object(player, "path_candidates", return_value=iter(())), \
+             patch.object(player.os.path, "isfile", return_value=False), \
+             patch.object(player, "find_player_bin", return_value="ffplay"):
+            result = player.cmd_check()
+            assert result["has_player"] is True
+            assert result["has_ytdlp"] is False
+
+    with patch.object(player, "find_player_bin", return_value=None), \
+         patch.object(player, "find_ytdlp_bin", side_effect=PermissionError("private path")):
+        result = player.cmd_check()
+        assert result["status"] == "ok"
+        assert result["has_player"] is False
+        assert result["has_ytdlp"] is None
+        assert result["check_error"] == "Could not check yt-dlp (PermissionError)."
+
+    with patch.object(player, "find_player_bin", side_effect=OSError("private path")), \
+         patch.object(player, "find_ytdlp_bin", return_value="yt-dlp"):
+        result = player.cmd_check()
+        assert result["has_player"] is None
+        assert result["has_ytdlp"] is True
+        assert result["check_error"] == "Could not check the audio player (OSError)."
+    print("PASS: A broken yt-dlp import or a failed component probe does not hide the other dependency status")
+
+def test_checks_require_working_executables():
+    with tempfile.TemporaryDirectory() as temp:
+        broken = os.path.join(temp, "broken")
+        working = os.path.join(temp, "working")
+        os.mkdir(broken)
+        os.mkdir(working)
+        for folder, response in ((broken, "exit 1"), (working, "echo 2026.12.06")):
+            binary = os.path.join(folder, "yt-dlp")
+            with open(binary, "w") as command:
+                command.write(f"#!/bin/sh\n{response}\n")
+            os.chmod(binary, 0o755)
+        with patch.dict(os.environ, {"PATH": os.pathsep.join((broken, working))}):
+            assert player.find_ytdlp_bin() == os.path.join(working, "yt-dlp")
+
+    with patch.object(player, "player_candidates", return_value=iter(("ffplay", "mpv"))), \
+         patch.object(player, "run_cmd", side_effect=[
+             subprocess.TimeoutExpired(["ffplay", "-version"], 3),
+             SimpleNamespace(returncode=0, stdout=b"mpv version"),
+         ]) as run:
+        assert player.find_player_bin() == "mpv"
+        assert [call.args[0] for call in run.call_args_list] == [["ffplay", "-version"], ["mpv", "--version"]]
+
+    def slow_portable_extractor(args, *, timeout, **kwargs):
+        if timeout < 4:
+            raise subprocess.TimeoutExpired(args, timeout)
+        return SimpleNamespace(returncode=0, stdout=b"2026.12.06")
+
+    with patch.object(player, "ytdlp_candidates", return_value=iter(("yt-dlp.exe",))), \
+         patch.object(player, "run_cmd", side_effect=slow_portable_extractor):
+        assert player.find_ytdlp_bin() == "yt-dlp.exe"
+    print("PASS: Broken or unresponsive executables are skipped in favor of working candidates")
+
+def test_windows_spawn_survives_job_breakaway_denial():
+    print("=== Test: Windows spawn falls back when the job refuses breakaway ===")
+    breakaway = player.WIN_CREATE_BREAKAWAY_FROM_JOB
+    denied = PermissionError(13, "Access is denied")
+    denied.winerror = 5
+    other = PermissionError(13, "Access is denied")
+    other.winerror = 32
+    calls = []
+
+    def launch_refusing_breakaway(*args, **kwargs):
+        calls.append(kwargs["creationflags"])
+        if kwargs["creationflags"] & breakaway:
+            raise denied
+        return "spawned"
+
+    fake_startupinfo = SimpleNamespace(dwFlags=0, wShowWindow=1)
+    fake_subprocess = SimpleNamespace(STARTUPINFO=lambda: fake_startupinfo, STARTF_USESHOWWINDOW=1)
+    with patch.object(player.sys, "platform", "win32"), patch.object(player, "subprocess", fake_subprocess), \
+         patch.object(player, "_breakaway_allowed", True), patch.object(player, "log_debug"):
+        assert player.spawn_cmd(launch_refusing_breakaway, ["x"]) == "spawned"
+        assert len(calls) == 2 and calls[0] & breakaway and not calls[1] & breakaway
+        assert calls[1] & player.WIN_DETACHED_PROCESS and calls[1] & player.WIN_CREATE_NO_WINDOW
+        assert player._breakaway_allowed is False
+        calls.clear()
+        assert player.spawn_cmd(launch_refusing_breakaway, ["x"]) == "spawned"
+        assert len(calls) == 1 and not calls[0] & breakaway
+
+    def launch_other_error(*args, **kwargs):
+        raise other
+
+    with patch.object(player.sys, "platform", "win32"), patch.object(player, "subprocess", fake_subprocess), \
+         patch.object(player, "_breakaway_allowed", True):
+        try:
+            player.spawn_cmd(launch_other_error, ["x"])
+            raise AssertionError("unrelated PermissionError must propagate")
+        except PermissionError as error:
+            assert error is other
+        assert player._breakaway_allowed is True
+    with patch.object(player.sys, "platform", "linux"):
+        assert "creationflags" not in player.get_subprocess_kwargs()
+    print("PASS: Windows spawn falls back when the job refuses breakaway")
+
+def test_23_auto_next_toggle_and_persistence():
+    print("=== Test 23: Auto Next Toggle & Persistence ===")
+    with tempfile.TemporaryDirectory() as td:
+        orig_cache = player.CACHE_DIR
+        player.set_cache_dir(td)
+        try:
+            assert player.read_auto_next() is True
+            res_off = player.cmd_auto_next("false")
+            assert res_off["status"] == "ok" and res_off["autoNext"] is False
+            assert player.read_auto_next() is False
+            if sys.platform != "win32":
+                assert (os.stat(player.AUTO_NEXT_FILE).st_mode & 0o777) == 0o600
+
+            player.write_state({"pid": 123, "status": "playing", "playing": True, "url": "https://example.com/a"})
+            res_on = player.cmd_auto_next("true")
+            assert res_on["autoNext"] is True
+            assert player.read_state()["autoNext"] is True
+
+            res_toggled = player.cmd_auto_next(None)
+            assert res_toggled["autoNext"] is False
+            assert player.read_auto_next() is False
+
+            res_bad = player.cmd_auto_next("maybe")
+            assert res_bad["status"] == "error"
+            assert player.read_auto_next() is False
+        finally:
+            player.set_cache_dir(orig_cache)
+    print("PASS: Test 23 - Auto Next toggle and persistence verified")
+
+def test_24_near_end_autoplay_prefetch():
+    print("=== Test 24: Near-End Related Autoplay Prefetch ===")
+    with tempfile.TemporaryDirectory() as td:
+        orig_cache = player.CACHE_DIR
+        player.set_cache_dir(td)
+        mock_player = os.path.join(td, "ffplay")
+        with open(mock_player, "w") as f:
+            f.write("#!/bin/sh\nsleep 10\n")
+        os.chmod(mock_player, 0o755)
+
+        related_calls = []
+
+        def fake_related(source, url, track_id=None, exclude_ids=None, exclude_urls=None, limit=10):
+            related_calls.append((source, url, set(exclude_ids or ()), set(exclude_urls or ())))
+            if len(related_calls) == 1:
+                return [
+                    {"id": "rel1", "title": "Related Song 1", "url": "https://www.youtube.com/watch?v=rel1bbbbbbb", "duration": 190, "source": "youtube", "stream_url": "https://stream/rel1", "resolved_at": int(time.time())}
+                ]
+            return [
+                {"id": "rel2", "title": "Related Song 2", "url": "https://www.youtube.com/watch?v=rel2ccccccc", "duration": 210, "source": "youtube", "stream_url": "https://stream/rel2", "resolved_at": int(time.time())}
+            ]
+
+        with (
+            patch.object(player, "find_player_bin", return_value=mock_player),
+            patch.object(player, "extract_stream_info", side_effect=lambda u: ("Playing Song", f"https://stream/{u[-4:]}", 180, None)),
+            patch.object(player, "launch_prefetch_worker") as prefetch_mock,
+            patch.object(player, "fetch_related_tracks", side_effect=fake_related),
+        ):
+            try:
+                r0 = player.cmd_play("https://www.youtube.com/watch?v=seed1aaaaaa")
+                assert r0["status"] == "playing"
+                assert r0["autoNext"] is True
+                assert player.read_queue() is None
+
+                # Early in playback (30s / 180s): should NOT fetch related tracks yet
+                st = player.read_state()
+                st["startTime"] = int(time.time()) - 30
+                st["duration"] = 180
+                player.write_state(st)
+                st_early = player.cmd_status()
+                assert st_early["status"] == "playing"
+                assert len(related_calls) == 0
+                assert player.read_queue() is None
+
+                # Nearly finished (165s / 180s -> 15s remaining): auto-fetches related & launches prefetch
+                st["startTime"] = int(time.time()) - 165
+                player.write_state(st)
+                st_near = player.cmd_status()
+                assert st_near["status"] == "playing"
+                assert st_near["title"] == "Playing Song"
+                assert len(related_calls) == 1
+                assert "seed1aaaaaa" in related_calls[0][2]
+                q = player.read_queue()
+                assert q is not None and q["kind"] == "autoplay"
+                assert q["current_index"] == 0 and len(q["items"]) == 2
+                assert prefetch_mock.call_count == 1
+
+                # Subsequent status ticks while still playing must not re-fetch
+                player.cmd_status()
+                assert len(related_calls) == 1
+
+                # Track finishes naturally -> immediately starts already-queued track 2
+                player.stop_process(r0)
+                st_done = player.read_state()
+                st_done["startTime"] = int(time.time()) - 185
+                player.write_state(st_done)
+                r1 = player.cmd_status()
+                assert r1["status"] == "playing"
+                assert "rel1bbbbbbb" in r1["url"]
+                assert player.read_queue()["current_index"] == 1
+
+                # Now at last track of queue (index 1 of 2): approaching end extends queue again
+                st1 = player.read_state()
+                st1["startTime"] = int(time.time()) - 175
+                st1["duration"] = 190
+                player.write_state(st1)
+                player.cmd_status()
+                assert len(related_calls) == 2
+                assert "rel1" in related_calls[1][2] and "seed1aaaaaa" in related_calls[1][2]
+                assert len(player.read_queue()["items"]) == 3
+
+                # Turn Auto Next OFF -> completing track 2 stops without advancing
+                player.cmd_auto_next("false")
+                player.stop_process(r1)
+                st_off = player.read_state()
+                st_off["startTime"] = int(time.time()) - 195
+                player.write_state(st_off)
+                r_idle = player.cmd_status()
+                assert r_idle["status"] == "idle"
+                assert r_idle["autoNext"] is False
+                assert player.read_queue() is None
+            finally:
+                player.cmd_stop()
+                player.set_cache_dir(orig_cache)
+    print("PASS: Test 24 - Near-end related autoplay prefetch verified")
+
+def test_25_single_track_autoplay_related_and_dedup():
+    print("=== Test 25: Single Track Autoplay Related & Deduplication ===")
+    with tempfile.TemporaryDirectory() as td:
+        orig_cache = player.CACHE_DIR
+        player.set_cache_dir(td)
+        mock_player = os.path.join(td, "ffplay")
+        with open(mock_player, "w") as f:
+            f.write("#!/bin/sh\nsleep 10\n")
+        os.chmod(mock_player, 0o755)
+
+        yt_next_payload = {
+            "playerOverlays": {
+                "playerOverlayRenderer": {
+                    "autoplay": {
+                        "playerOverlayAutoplayRenderer": {
+                            "videoId": "nextVid1111",
+                            "videoTitle": {"simpleText": "Next Recommended"},
+                        }
+                    }
+                }
+            },
+            "contents": {
+                "twoColumnWatchNextResults": {
+                    "secondaryResults": {
+                        "secondaryResults": {
+                            "results": [
+                                {
+                                    "lockupViewModel": {
+                                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                        "contentId": "liveVid9999",
+                                        "metadata": {"lockupMetadataViewModel": {"title": {"content": "24/7 Live Radio"}}},
+                                        "contentImage": {"thumbnailViewModel": {"overlays": [{"thumbnailBottomOverlayViewModel": {"badges": [{"thumbnailBadgeViewModel": {"text": "LIVE", "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE"}}]}}]}},
+                                    }
+                                },
+                                {
+                                    "lockupViewModel": {
+                                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                                        "contentId": "seedVid0000",
+                                        "metadata": {"lockupMetadataViewModel": {"title": {"content": "Same Seed Video"}}},
+                                        "contentImage": {"thumbnailViewModel": {"overlays": [{"thumbnailBottomOverlayViewModel": {"badges": [{"thumbnailBadgeViewModel": {"text": "3:10", "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT"}}]}}]}},
+                                    }
+                                },
+                                {
+                                    "compactVideoRenderer": {
+                                        "videoId": "nextVid2222",
+                                        "title": {"simpleText": "Third Classic Track"},
+                                        "lengthText": {"simpleText": "4:05"},
+                                    }
+                                },
+                            ]
+                        }
+                    }
+                }
+            },
+        }
+
+        sc_resolve_payload = {"id": 999001, "title": "SC Seed"}
+        sc_related_payload = {
+            "collection": [
+                {"id": 999002, "title": "SC Related Track", "permalink_url": "https://soundcloud.com/a/related", "duration": 195000, "policy": "ALLOW", "user": {"username": "DJ"}}
+            ]
+        }
+
+        def fake_fetch(url, data=None, headers=None, timeout=8):
+            if "youtubei/v1/next" in url:
+                return json.dumps(yt_next_payload)
+            if "api-v2.soundcloud.com/resolve" in url:
+                return json.dumps(sc_resolve_payload)
+            if "api-v2.soundcloud.com/tracks/999001/related" in url:
+                return json.dumps(sc_related_payload)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with (
+            patch.object(player, "find_player_bin", return_value=mock_player),
+            patch.object(player, "extract_stream_info", side_effect=lambda u: ("Track Title", f"https://stream/{u[-4:]}", 190, None)),
+            patch.object(player, "launch_prefetch_worker"),
+            patch.object(player, "fetch_http_text", side_effect=fake_fetch),
+            patch.object(player, "read_sc_client_id", return_value="test_sc_client_id_1234567890"),
+        ):
+            try:
+                yt_related = player.fetch_youtube_related("seedVid0000")
+                assert [x["id"] for x in yt_related] == ["nextVid1111", "nextVid2222"]
+                assert yt_related[1]["duration"] == 245
+
+                r0 = player.cmd_play("https://www.youtube.com/watch?v=seedVid0000")
+                assert r0["source"] == "youtube"
+                player.stop_process(r0)
+                st = player.read_state()
+                st["startTime"] = int(time.time()) - 200
+                st["duration"] = 190
+                player.write_state(st)
+
+                # Auto-next on single YouTube track plays related track 1 and allows PREV back to seed
+                r_auto = player.cmd_status()
+                assert r_auto["status"] == "playing"
+                assert "nextVid1111" in r_auto["url"]
+                assert player.read_queue()["current_index"] == 1
+
+                r_prev = player.cmd_prev()
+                assert "seedVid0000" in r_prev["url"]
+
+                # Manual NEXT on single SoundCloud track advances to related SC track
+                player.cmd_stop()
+                r_sc = player.cmd_play("https://soundcloud.com/a/seed")
+                assert r_sc["source"] == "soundcloud"
+                r_sc_next = player.cmd_next()
+                assert r_sc_next["url"] == "https://soundcloud.com/a/related"
+                assert r_sc_next["source"] == "soundcloud"
+            finally:
+                player.cmd_stop()
+                player.set_cache_dir(orig_cache)
+    print("PASS: Test 25 - Single track autoplay related and deduplication verified")
+
 def main():
     suite_td = tempfile.mkdtemp(prefix="pixel_hq_test_cache_")
     orig_env = os.environ.get("PIXEL_HQ_CACHE_DIR")
@@ -1059,7 +1475,16 @@ def main():
         test_18_macos_process_ownership()
         test_19_search_youtube_and_soundcloud_filtering()
         test_20_search_validation_errors_and_lock_isolation()
-        print("All 20 Music Player unit test suites passed successfully!")
+        test_21_macos_prefetch_worker_ownership()
+        test_22_linux_prefetch_worker_ownership()
+        test_23_auto_next_toggle_and_persistence()
+        test_24_near_end_autoplay_prefetch()
+        test_25_single_track_autoplay_related_and_dedup()
+        test_playback_failure_messages()
+        test_check_keeps_independent_dependency_results()
+        test_checks_require_working_executables()
+        test_windows_spawn_survives_job_breakaway_denial()
+        print("All applicable Music Player test suites passed successfully!")
     finally:
         player.set_cache_dir(orig_cache)
         if orig_env is not None:

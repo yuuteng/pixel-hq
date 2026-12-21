@@ -1,5 +1,5 @@
 // Pixel HQ Floor Switcher
-// Instant switching between workspace floors with quick search, arrow navigation, 1-9 shortcuts, and Ctrl+P cycling.
+// Instant switching between workspace floors with quick search, arrow navigation, 1-9 shortcuts, and Ctrl+` cycling.
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
@@ -36,7 +36,7 @@ export default class CompanySwitcher extends View {
     this.input.focus();
     cx.timer.after(200, () => this.input.focus());
 
-    // Listen to nextCommand for cycling commands when Ctrl+P is pressed repeatedly
+    // Listen to nextCommand for cycling commands when Ctrl+` is pressed repeatedly
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
@@ -105,9 +105,9 @@ export default class CompanySwitcher extends View {
         }
 
         const isCtrlOrCmd = Boolean(e.modifiers?.control || e.modifiers?.platform);
-        const isP = e.key === "p" || e.key === "P" || e.keystroke?.endsWith("-p");
+        const isBacktick = e.key === "`" || e.key === "~" || e.key === "grave" || e.key === "Backquote" || e.keystroke?.endsWith("-`") || e.keystroke?.endsWith("-grave");
 
-        if (isCtrlOrCmd && isP) {
+        if (isCtrlOrCmd && isBacktick) {
           if (list.length > 0) {
             if (e.modifiers?.shift) {
               this.selected = (this.selected - 1 + list.length) % list.length;
@@ -205,7 +205,7 @@ export default class CompanySwitcher extends View {
                       .text_size(8.5)
                       .font_bold()
                       .text_color("#89b4fa")
-                      .child("CTRL+P"),
+                      .child("CTRL+`"),
                   ),
               )
               .child(
@@ -387,7 +387,7 @@ export default class CompanySwitcher extends View {
               .font_family(MONO)
               .text_size(9)
               .text_color("#6c7086")
-              .child("CTRL+P TO CYCLE · 1–9 TO JUMP · ENTER SELECT")
+              .child("CTRL+` TO CYCLE · 1–9 TO JUMP · ENTER SELECT")
               .child("ESC CLOSE"),
           ),
       );

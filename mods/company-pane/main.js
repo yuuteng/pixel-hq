@@ -45,7 +45,7 @@ const ticketsOf = (p) => {
   const shown = list.includes(picked) ? picked : list[0];
   return shown ? [shown, ...list.filter((k) => k !== shown)] : [];
 };
-const ROLE = (p) => agentOf(p.program?.key, tabNameOf(p))?.role ?? (p.program?.shell ? "Terminal" : (p.program?.name ?? "Contractor"));
+const ROLE = (p) => agentOf(p.program?.key)?.role ?? (p.program?.shell ? "Terminal" : (p.program?.name ?? "Contractor"));
 
 function paneFrame(node) {
   if (!node || node.hidden) return null;
@@ -125,7 +125,7 @@ export default class CompanyPane extends View {
     if (!p) return div();
     const st = p.status;
     const pane = p.pane;
-    const species = agentOf(p.program?.key, tabNameOf(p))?.species ?? null;
+    const species = agentOf(p.program?.key) ? (shared("pixel-hq.cast")?.by?.[p.terminal]?.s ?? agentOf(p.program?.key).species) : null;
     const bottom = paneFrame(layout())?.header?.position === "bottom";
     const H = 30;
     const avatar = species

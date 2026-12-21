@@ -1,129 +1,27 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { theme, run, shared, setShared, closeOverlay, checking, appHome, exec, window, props, readTextFile, writeTextFile, settings } from "herdr";
+import {
+  SETUP_KEY, INSTALL_TIMEOUT, DEPENDENCY_CHECK_TIMEOUT, INSTALL_EXIT_MARKER,
+  INSTALLER_NAMES, DEPENDENCIES, PLAYER_START_ERROR, CHECK_ERROR,
+  LINUX_INSTALL, missingPackages, dependencyStatusMessage, wingetCommand,
+  powerShellArgs, powerShellString, probeWinget, windowsInstallScript,
+  needsYtDlp, resetDetectedPythonBin, PLAYER_FILE, pathFromAppHome,
+  hostPlatform, windowPlatform, hostAppHomeSync, getPythonBin,
+  playerFileNotFound, execPlayer, restorePlayerFile, readPlayerResponse,
+  runPlayer, describeCheckFailure, findHomebrew,
+} from "./deps.js";
+import { MONO, box, formatTime } from "./ui.js";
+import { SEARCH_SOURCE_KEY, SEARCH_STATE_KEY, SEARCH_LIMIT, normalizePlayableUrl, PRESETS, renderSearchResults } from "./search.js";
+import { renderSetupGuide } from "./guide.js";
+import {
+  renderInstallProgress, pollSetup, removeInstallLog, installDependencies,
+  finishInstall, showInstallSuccess, checkDeps, runSetupCheck,
+  openTerminal, installYtDlpOnly, finishYtDlpInstall,
+} from "./setup.js";
 
-const MONO = "JetBrains Mono, Menlo, monospace";
 const VOLUME_KEY = "pixel-hq.music.volume";
 const VOLUME_STEP = 10;
-const SETUP_KEY = "pixel-hq.music-setup";
-const SEARCH_SOURCE_KEY = "pixel-hq.music-search.source";
-const SEARCH_STATE_KEY = "pixel-hq.music-search";
-const SEARCH_LIMIT = 8;
-const INSTALL_TIMEOUT = 600000;
-const INSTALL_EXIT_MARKER = "PIXEL_HQ_INSTALL_EXIT=";
-const INSTALLER_NAMES = { macos: "Homebrew", linux: "pip / system packages", windows: "pip / WinGet" };
-const LINUX_INSTALL = `
-export PIP_NO_INPUT=1 PYTHONUNBUFFERED=1
-install_system() {
-  package=$1
-  if command -v apt-get >/dev/null && {
-    printf 'Installing %s with APT\\n' "$package"
-    { [ "$package" != ffmpeg ] || sudo -n apt-get update; } &&
-      sudo -n apt-get install -y "$package"
-  }; then
-    return 0
-  fi
-  if command -v dnf >/dev/null && {
-    printf 'Installing %s with DNF\\n' "$package"
-    sudo -n dnf install -y "$package"
-  }; then
-    return 0
-  fi
-  if command -v pacman >/dev/null; then
-    printf 'Installing %s with Pacman\\n' "$package"
-    sudo -n pacman -S --noconfirm "$package"
-    return $?
-  fi
-  return 1
-}
-install_ytdlp() {
-  for python in python3 python; do
-    command -v "$python" >/dev/null || continue
-    printf 'Installing yt-dlp with %s -m pip\\n' "$python"
-    "$python" -m pip install --upgrade yt-dlp && return 0
-  done
-  for pip in pip3 pip; do
-    command -v "$pip" >/dev/null || continue
-    printf 'Installing yt-dlp with %s\\n' "$pip"
-    "$pip" install --upgrade yt-dlp && return 0
-  done
-  install_system yt-dlp
-}
-status=0
-for target do
-  case "$target" in
-    ffmpeg) install_system ffmpeg || status=$? ;;
-    yt-dlp) install_ytdlp || status=$? ;;
-  esac
-done
-exit "$status"`;
-
-function powerShellArgs(script) {
-  return ["-NoProfile", "-NonInteractive", "-Command", script];
-}
-
-function powerShellString(value) {
-  return `'${value.replace(/'/g, "''")}'`;
-}
-
-function windowsInstallScript(logPath, packages) {
-  const targets = packages.map(powerShellString).join(", ");
-  return `
-$log = [System.IO.StreamWriter]::new(${powerShellString(logPath)}, $false, [System.Text.UTF8Encoding]::new($false))
-$log.AutoFlush = $true
-$env:PIP_NO_INPUT = '1'
-$env:PYTHONUNBUFFERED = '1'
-$wingetArgs = @('install', '--exact', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity', '--id')
-function Invoke-Installer($command, [string[]]$arguments) {
-  if (-not (Get-Command $command -CommandType Application -ErrorAction SilentlyContinue)) {
-    $log.WriteLine('Command unavailable: ' + $command)
-    return 1
-  }
-  $log.WriteLine('Running ' + $command + ' ' + ($arguments -join ' '))
-  & $command @arguments 2>&1 | ForEach-Object {
-    $line = if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ }
-    if ($line) { $log.WriteLine($line) }
-  }
-  return $LASTEXITCODE
-}
-function Install-YtDlp {
-  foreach ($python in @('python', 'py', 'python3')) {
-    if ((Invoke-Installer $python @('-m', 'pip', 'install', '--upgrade', 'yt-dlp')) -eq 0) { return 0 }
-  }
-  foreach ($pip in @('pip', 'pip3')) {
-    if ((Invoke-Installer $pip @('install', '--upgrade', 'yt-dlp')) -eq 0) { return 0 }
-  }
-  return (Invoke-Installer 'winget' ($wingetArgs + 'yt-dlp.yt-dlp'))
-}
-$status = 0
-try {
-  foreach ($target in @(${targets})) {
-    if ($target -eq 'ffmpeg') {
-      $code = Invoke-Installer 'winget' ($wingetArgs + 'Gyan.FFmpeg')
-    } else {
-      $code = Install-YtDlp
-    }
-    if ($code -ne 0) { $status = $code }
-  }
-} catch {
-  $log.WriteLine([string]$_)
-  $status = 1
-} finally {
-  $log.WriteLine('${INSTALL_EXIT_MARKER}' + $status)
-  $log.Dispose()
-}
-exit $status`;
-}
-
-const notch = (c, [l, r, t, b]) => [
-  div().absolute().left(l + 2).right(r + 2).top(t).bottom(b).bg(c),
-  div().absolute().left(l).right(r).top(t + 2).bottom(b + 2).bg(c),
-];
-const box = (frame, fill, shadow) => [
-  ...notch(shadow, [2, 0, 2, 0]),
-  ...notch(frame, [0, 2, 0, 2]),
-  ...notch(fill, [2, 4, 2, 4]),
-];
 
 async function ensureMusicHotkey(cx) {
   try {
@@ -134,7 +32,7 @@ async function ensureMusicHotkey(cx) {
   try {
     const home = appHome();
     if (!home) return;
-    const path = `${home}/keys.json`;
+    const path = pathFromAppHome("keys.json", home);
     const raw = await readTextFile(path).catch(() => null);
     if (!raw) return;
     const parsed = JSON.parse(raw);
@@ -157,7 +55,7 @@ async function syncSettingsVisibility(disabled) {
   try {
     const home = appHome();
     if (!home) return;
-    const path = `${home}/settings.json`;
+    const path = pathFromAppHome("settings.json", home);
     const raw = await readTextFile(path).catch(() => null);
     if (!raw) return;
     const parsed = JSON.parse(raw);
@@ -179,38 +77,6 @@ async function syncSettingsVisibility(disabled) {
   } catch {}
 }
 
-let detectedPythonBin = null;
-
-async function getPythonBin() {
-  if (detectedPythonBin) return detectedPythonBin;
-  const script = `${appHome()}/mods/company-music/player.py`;
-  const isWin = window()?.platform === "windows" || appHome().includes(":") || appHome().includes("\\");
-  const isMac = window()?.platform === "macos";
-  const candidates = isWin ? ["python", "py", "python3"] : ["python3", "python"];
-  if (isMac) candidates.unshift("/opt/homebrew/bin/python3", "/usr/local/bin/python3");
-  for (const bin of candidates) {
-    const r = await exec(bin, [script, "check"], { timeout: 4000 }).catch(() => null);
-    if (r?.stdout && r.stdout.includes('"status"')) {
-      detectedPythonBin = bin;
-      return bin;
-    }
-  }
-  return null;
-}
-
-async function runPlayer(args, timeout = 15000) {
-  const bin = await getPythonBin();
-  if (!bin) return null;
-  const script = `${appHome()}/mods/company-music/player.py`;
-  const r = await exec(bin, [script, ...args], { timeout }).catch(() => null);
-  if (!r?.stdout) return null;
-  try {
-    return JSON.parse(r.stdout.trim().split("\n").pop());
-  } catch {
-    return null;
-  }
-}
-
 // Shown at once on Pause / Resume, before player.py answers: the real position frozen (or restarted) at the click.
 function flipPause(cur, pause) {
   if (!cur) return cur;
@@ -219,26 +85,6 @@ function flipPause(cur, pause) {
   return { ...cur, playing: !pause, status: pause ? "paused" : "playing", position: pos, positionAt: now };
 }
 
-async function findHomebrew() {
-  for (const bin of ["/opt/homebrew/bin/brew", "/usr/local/bin/brew", "brew"]) {
-    const result = await exec(bin, ["--version"], { timeout: 4000 }).catch(() => null);
-    if (result?.code === 0) return bin;
-  }
-  return null;
-}
-
-function formatTime(seconds) {
-  if (!seconds || isNaN(seconds) || seconds < 0) return "00:00";
-  const s = Math.floor(seconds);
-  const m = Math.floor(s / 60);
-  const rem = s % 60;
-  if (m >= 60) {
-    const h = Math.floor(m / 60);
-    const remM = m % 60;
-    return `${h}:${remM.toString().padStart(2, "0")}:${rem.toString().padStart(2, "0")}`;
-  }
-  return `${m.toString().padStart(2, "0")}:${rem.toString().padStart(2, "0")}`;
-}
 
 function isMusicBoxHidden() {
   const sh = shared("pixel-hq.musicbox.hidden");
@@ -253,22 +99,7 @@ function isMusicBoxHidden() {
   return false;
 }
 
-function normalizePlayableUrl(raw) {
-  const text = (raw || "").trim();
-  if (!text) return null;
-  if (/^https?:\/\//i.test(text)) return text;
-  if (!/\s/.test(text) && /^(?:www\.)?(?:youtube\.com\/|youtu\.be\/|music\.youtube\.com\/|soundcloud\.com\/)/i.test(text)) {
-    return `https://${text}`;
-  }
-  return null;
-}
 
-const PRESETS = [
-  { id: "somafm-chill", title: "SomaFM Groove Salad", desc: "Ambient & Downtempo", url: "https://ice2.somafm.com/groovesalad-128-mp3", tag: "Direct MP3" },
-  { id: "nightwave", title: "Nightwave Plaza", desc: "Vaporwave & City Pop", url: "https://radio.plaza.one/mp3", tag: "Direct MP3" },
-  { id: "defcon", title: "SomaFM DEF CON", desc: "Hacker Chiptune & Beats", url: "https://ice1.somafm.com/defcon-128-mp3", tag: "Direct MP3" },
-  { id: "dronezone", title: "SomaFM Drone Zone", desc: "Ambient Space & Focus", url: "https://ice6.somafm.com/dronezone-128-mp3", tag: "Direct MP3" },
-];
 
 export default class CompanyMusic extends View {
   init(_props, cx) {
@@ -286,19 +117,23 @@ export default class CompanyMusic extends View {
     this.volumeError = null;
     this.volumeTarget = null;
     this.volumeBusy = false;
+    this.autoNextBusy = false;
+    this.statusBusy = false;
     this.busy = false;
     this.depStatus = null;
     cx.spawn(async (cx) => {
       await ensureMusicHotkey(cx);
     });
     this.showGuide = false;
-    this.guideTab = window()?.platform === "windows" ? "windows" : window()?.platform === "macos" ? "macos" : "linux";
+    this.guideTab = this.platform();
+    this.setupChecking = false;
     this.installMsg = null;
     this.installSuccess = null;
     this.installProgress = null;
     this.readingInstallProgress = false;
     this.history = shared("pixel-hq.music")?.history || [];
     const curMusic = shared("pixel-hq.music");
+    this.autoNext = typeof curMusic?.autoNext === "boolean" ? curMusic.autoNext : true;
     if (curMusic?.error && curMusic.status !== "error") {
       setShared("pixel-hq.music", { ...curMusic, error: null });
     }
@@ -322,6 +157,7 @@ export default class CompanyMusic extends View {
     this.urlInput.focus();
 
     if (checking()) return;
+
 
     cx.timer.after(150, () => this.urlInput.focus());
     this.checkDeps(cx);
@@ -353,148 +189,47 @@ export default class CompanyMusic extends View {
   }
 
   renderInstallProgress(setup) {
-    const text = this.installProgress?.logPath === setup?.logPath && this.installProgress?.text;
-    return div()
-      .w_full()
-      .truncate()
-      .text_size(10)
-      .text_color("#a6adc8")
-      .tooltip(text || "Waiting for installer output…")
-      .child(text || "Waiting for installer output…");
+    return renderInstallProgress(this, setup);
   }
-
   pollSetup(cx) {
-    const setup = shared(SETUP_KEY);
-    if (!setup?.installing || this.readingInstallProgress) return;
-    const expiresAt = setup.expiresAt ?? setup.startedAt + 180000;
-    if (!setup.startedAt || Date.now() >= expiresAt) {
-      setShared(SETUP_KEY, null);
-      if (setup.logPath) this.removeInstallLog(setup);
-      this.installMsg = "Installation timed out. Click Re-check or use Open Terminal.";
-      if (setup.ytDlpOnly) this.error = "yt-dlp installation timed out. Try again or use Open Terminal.";
-      cx.notify();
-      return;
-    }
-    if (!setup.logPath || setup.verifying) return;
-
-    this.readingInstallProgress = true;
-    cx.spawn(async (cx) => {
-      try {
-        const result = await (setup.platform === "windows"
-          ? exec("powershell", powerShellArgs(`[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Get-Content -Tail 25 -Encoding UTF8 -LiteralPath ${powerShellString(setup.logPath)}`), { timeout: 3000 })
-          : exec("/usr/bin/tail", ["-c", "4096", setup.logPath], { timeout: 2000 })).catch(() => null);
-        const current = shared(SETUP_KEY);
-        if (current?.logPath !== setup.logPath || current.verifying || result?.code !== 0) return;
-        const lines = result.stdout.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-          .split(/[\r\n]+/).map((line) => line.trim()).filter((line) => /[\p{L}\p{N}]/u.test(line));
-        const lastLine = lines.pop();
-        const exitCode = lastLine?.startsWith(INSTALL_EXIT_MARKER) ? Number(lastLine.slice(INSTALL_EXIT_MARKER.length)) : null;
-        const detail = exitCode === null ? lastLine : lines.pop();
-        if (detail && (this.installProgress?.logPath !== setup.logPath || this.installProgress.text !== detail)) {
-          this.installProgress = { logPath: setup.logPath, text: detail };
-          cx.notify();
-        }
-        if (exitCode !== null) await this.finishInstall(setup, exitCode, cx);
-      } finally {
-        this.readingInstallProgress = false;
-      }
-    });
+    return pollSetup(this, cx);
   }
-
   removeInstallLog(setup) {
-    const result = setup.platform === "windows"
-      ? exec("powershell", powerShellArgs(`Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath ${powerShellString(setup.logPath)}`), { timeout: 3000 })
-      : exec("/bin/rm", ["-f", setup.logPath], { timeout: 2000 });
-    result.catch(() => null);
+    return removeInstallLog(this, setup);
   }
-
   async installDependencies(platform, packages, ytDlpOnly, cx) {
-    const startedAt = Date.now();
-    const setup = {
-      installing: true,
-      platform,
-      msg: `Installing ${packages.join(", ")} via ${INSTALLER_NAMES[platform]}...`,
-      startedAt,
-      expiresAt: startedAt + INSTALL_TIMEOUT + 15000,
-      logPath: `${appHome()}/.music-install-${startedAt}.log`,
-      ytDlpOnly
-    };
-    this.installMsg = null;
-    this.installSuccess = null;
-    this.installProgress = null;
-    setShared(SETUP_KEY, setup);
-    cx.notify();
-
-    let command = ["/bin/sh", "-c", LINUX_INSTALL, "pixel-hq-linux-install", ...packages];
-    if (platform === "macos") {
-      const brew = await findHomebrew();
-      if (shared(SETUP_KEY)?.logPath !== setup.logPath) return;
-      if (!brew) {
-        await this.finishInstall(setup, null, cx);
-        return;
-      }
-      command = [brew, "install", ...packages];
-    }
-
-    const script = `umask 077
-log=$1
-shift
-{
-  printf 'Starting installer…\\n'
-  NONINTERACTIVE=1 HOMEBREW_NO_COLOR=1 HOMEBREW_NO_EMOJI=1 "$@"
-  result=$?
-  printf '\\n${INSTALL_EXIT_MARKER}%s\\n' "$result"
-  exit "$result"
-} > "$log" 2>&1`;
-    const result = await (platform === "windows"
-      ? exec("powershell", powerShellArgs(windowsInstallScript(setup.logPath, packages)), { timeout: INSTALL_TIMEOUT })
-      : exec("/bin/sh", ["-c", script, "pixel-hq-install", setup.logPath, ...command], { timeout: INSTALL_TIMEOUT })).catch(() => null);
-    await this.finishInstall(setup, result?.code ?? -1, cx);
+    return installDependencies(this, platform, packages, ytDlpOnly, cx);
   }
-
   async finishInstall(setup, exitCode, cx) {
-    const current = shared(SETUP_KEY);
-    if (current?.logPath !== setup.logPath || current.verifying) return;
-    setShared(SETUP_KEY, {
-      ...setup,
-      verifying: true,
-      expiresAt: Date.now() + 25000,
-      msg: setup.ytDlpOnly ? "Verifying yt-dlp installation..." : "Verifying audio dependencies..."
-    });
+    return finishInstall(this, setup, exitCode, cx);
+  }
+  showInstallSuccess(message, cx) {
+    return showInstallSuccess(this, message, cx);
+  }
+  async syncStatus(cx) {
+    if (this.volumeBusy || this.statusBusy) return;
+    this.statusBusy = true;
     try {
-      const deps = await this.checkDeps(cx);
-      if (shared(SETUP_KEY)?.logPath !== setup.logPath) return;
-      if (setup.ytDlpOnly && deps?.has_ytdlp) {
-        this.finishYtDlpInstall(cx);
-      } else if (!deps?.has_player || !deps?.has_ytdlp) {
-        const message = exitCode === null
-          ? "Homebrew was not found. Install Homebrew, then click Re-check."
-          : exitCode === 0
-            ? "Some dependencies are missing. See the Terminal commands below."
-            : "Automatic installation failed. Use the setup guide to install manually.";
-        this.installMsg = message;
-        if (setup.ytDlpOnly) this.error = `Could not install yt-dlp. ${message}`;
+      const res = await runPlayer(["status"], 25000);
+      if (!res || this.volumeBusy) return;
+      if (Array.isArray(res.history)) {
+        this.history = res.history;
       }
+      if (typeof res.autoNext === "boolean") {
+        this.autoNext = res.autoNext;
+      }
+      if (res.status === "playing" || res.status === "paused" || res.status === "error" || res.status === "idle") {
+        this.busy = false;
+      }
+      setShared("pixel-hq.music", res);
+      if (cx) cx.notify();
     } finally {
-      if (shared(SETUP_KEY)?.logPath === setup.logPath) {
-        setShared(SETUP_KEY, null);
-        this.removeInstallLog(setup);
-      }
+      this.statusBusy = false;
     }
   }
 
-  async syncStatus(cx) {
-    if (this.volumeBusy) return;
-    const res = await runPlayer(["status"], 15000);
-    if (!res || this.volumeBusy) return;
-    if (Array.isArray(res.history)) {
-      this.history = res.history;
-    }
-    if (res.status === "playing" || res.status === "paused" || res.status === "error" || res.status === "idle") {
-      this.busy = false;
-    }
-    setShared("pixel-hq.music", res);
-    if (cx) cx.notify();
+  async checkDeps(cx, keepGuide = false) {
+    return checkDeps(this, cx, keepGuide);
   }
 
   async loadQueue(cx) {
@@ -638,27 +373,9 @@ shift
       );
   }
 
-  async checkDeps(cx) {
-    detectedPythonBin = null;
-    const res = await runPlayer(["check"], 4000);
-    if (!res) {
-      if (window()?.platform === "macos") {
-        this.depStatus = { platform: "darwin", has_player: false, has_ytdlp: false };
-        this.showGuide = true;
-        if (cx) cx.notify();
-      }
-      return;
-    }
-    this.depStatus = { ...res, has_python: true };
-    this.showGuide = !res.has_player;
-    const setup = shared(SETUP_KEY);
-    if (setup?.installing && !setup.expiresAt && res.has_player && res.has_ytdlp) {
-      setShared(SETUP_KEY, null);
-    }
-    if (cx) cx.notify();
-    return this.depStatus;
+  runSetupCheck(install, cx) {
+    return runSetupCheck(this, install, cx);
   }
-
   async loadHistory(cx) {
     const res = await runPlayer(["history"], 4000);
     if (Array.isArray(res?.history)) {
@@ -676,64 +393,14 @@ shift
   }
 
   async openTerminal(targetOs, cx) {
-    const detectedPlatform = this.platform();
-    if (targetOs !== detectedPlatform) {
-      this.installMsg = `Cannot open ${targetOs} terminal on ${detectedPlatform}. Switch to ${detectedPlatform} tab.`;
-      if (cx) cx.notify();
-      return;
-    }
-
-    this.installMsg = "Opened terminal window. Run the command and click Re-check!";
-    if (cx) cx.notify();
-
-    if (targetOs === "windows") {
-      await exec("powershell", ["-NoProfile", "-Command", "Start-Process powershell -ArgumentList '-NoExit', '-Command', 'winget install Gyan.FFmpeg yt-dlp.yt-dlp'"]).catch(() => {
-        exec("cmd.exe", ["/c", "start", "powershell", "-NoExit", "-Command", "winget install Gyan.FFmpeg yt-dlp.yt-dlp"]).catch(() => null);
-      });
-    } else if (targetOs === "macos") {
-      const brew = await findHomebrew();
-      const result = brew && await exec("osascript", ["-e", `tell application "Terminal" to do script "${brew} install python ffmpeg yt-dlp"`]).catch(() => null);
-      if (result?.code !== 0) {
-        this.installMsg = "Could not open Terminal for setup. Run the commands below in Terminal.";
-        if (cx) cx.notify();
-      }
-    } else if (targetOs === "linux") {
-      await exec("sh", ["-c", 'x-terminal-emulator -e "sudo apt-get install -y ffmpeg yt-dlp" || gnome-terminal -- bash -c "sudo apt-get install -y ffmpeg yt-dlp; exec bash" || xterm -e "sudo apt-get install -y ffmpeg yt-dlp"']).catch(() => null);
-    }
+    return openTerminal(this, targetOs, cx);
   }
-
   async installYtDlpOnly(cx) {
-    if (!this.installing) await this.installDependencies(this.platform(), ["yt-dlp"], true, cx);
+    return installYtDlpOnly(this, cx);
   }
-
   finishYtDlpInstall(cx) {
-    const val = this.urlInput?.value?.()?.trim();
-    const playableUrl = normalizePlayableUrl(val);
-    const music = shared("pixel-hq.music");
-    const failedTrackUrl = music?.status === "error" && music?.error?.includes("yt-dlp")
-      ? normalizePlayableUrl(music?.url)
-      : null;
-    const retryPlayUrl = playableUrl || failedTrackUrl;
-    this.error = null;
-    this.searchError = null;
-    if (retryPlayUrl) {
-      const startPlayback = !(music?.url === retryPlayUrl && (music.playing || music.status === "buffering"));
-      this.installSuccess = startPlayback
-        ? "yt-dlp installed successfully! Starting playback..."
-        : "yt-dlp installed successfully!";
-      if (startPlayback) cx.timer.after(600, (cx) => this.play(retryPlayUrl, null, cx));
-    } else if (val) {
-      this.installSuccess = "yt-dlp installed successfully! Searching...";
-      cx.timer.after(600, (cx) => this.search(val, cx));
-    } else {
-      this.installSuccess = "yt-dlp installed successfully!";
-    }
-    cx.timer.after(4000, (cx) => {
-      this.installSuccess = null;
-      cx.notify();
-    });
+    return finishYtDlpInstall(this, cx);
   }
-
   submitInput(cx) {
     const raw = this.urlInput?.value?.()?.trim();
     if (!raw) return;
@@ -807,7 +474,10 @@ shift
   }
 
   platform() {
-    return window()?.platform || (this.depStatus?.platform === "win32" ? "windows" : this.depStatus?.platform === "darwin" ? "macos" : "linux");
+    const platform = hostPlatform || window()?.platform;
+    if (platform) return platform;
+    if (this.depStatus?.platform === "win32" || /^[A-Z]:[\\/]|^\\\\/i.test(appHome())) return "windows";
+    return this.depStatus?.platform === "darwin" ? "macos" : "linux";
   }
 
   async runAutoInstall(targetOs, cx) {
@@ -819,11 +489,36 @@ shift
       return;
     }
 
-    const packages = [];
-    if (targetOs === "macos" && !this.depStatus?.has_python) packages.push("python");
-    if (!this.depStatus?.has_player) packages.push("ffmpeg");
-    if (!this.depStatus?.has_ytdlp) packages.push("yt-dlp");
-    if (packages.length) await this.installDependencies(targetOs, packages, false, cx);
+    let deps = await this.checkDeps(cx, this.showGuide);
+    if (this.installing) return;
+
+    const restorePlayer = deps.player_file_missing;
+    if (restorePlayer) {
+      this.installMsg = "Restoring MusicBox’s player.py…";
+      cx.notify();
+      const failure = await restorePlayerFile().catch(() => "Check write access to the Herdr app folder.");
+      if (failure) {
+        this.installMsg = `Could not restore MusicBox’s player.py. ${failure} Try Auto-Install again.`;
+        cx.notify();
+        return;
+      }
+      deps = await this.checkDeps(cx);
+      if (deps.player_file_missing) {
+        this.installMsg = "MusicBox’s player.py could not be opened after repair. Check the Herdr app home path, then click Re-check.";
+        cx.notify();
+        return;
+      }
+      if (this.installing) return;
+    }
+
+    const packages = missingPackages(deps);
+    if (packages.length) {
+      await this.installDependencies(targetOs, packages, false, cx);
+    } else {
+      this.installMsg = dependencyStatusMessage(deps);
+      if (restorePlayer && deps.has_player) this.showInstallSuccess("MusicBox was restored. Audio engine is ready.", cx);
+      cx.notify();
+    }
   }
 
   async play(url, presetTitle, cx) {
@@ -845,6 +540,7 @@ shift
       title: safeTitle || "Buffering stream...",
       url: cleanUrl,
       error: null,
+      autoNext: curMusic.autoNext ?? this.autoNext ?? true,
       history: this.history && this.history.length > 0 ? this.history : (curMusic.history || [])
     });
     cx.notify();
@@ -865,9 +561,11 @@ shift
           url: cleanUrl,
           error: res.error,
           source: "direct",
+          autoNext: res.autoNext ?? curMusic.autoNext ?? this.autoNext ?? true,
           history: this.history && this.history.length > 0 ? this.history : (curMusic.history || [])
         });
         if (res.error.includes("Neither ffplay nor mpv found")) {
+          this.depStatus = { ...this.depStatus, has_python: true, has_player: false };
           this.showGuide = true;
         }
       } else if (res) {
@@ -882,7 +580,7 @@ shift
           history: Array.isArray(res.history) ? res.history : (this.history || curMusic.history || [])
         });
       } else {
-        this.error = "Could not start audio player. Verify Python, ffplay or mpv is installed.";
+        this.error = PLAYER_START_ERROR;
         setShared("pixel-hq.music", {
           ...curMusic,
           playing: false,
@@ -893,6 +591,9 @@ shift
           source: "direct",
           history: this.history && this.history.length > 0 ? this.history : (curMusic.history || [])
         });
+        if (this.depStatus?.has_player !== false && this.depStatus?.has_python !== false) {
+          await this.checkDeps(cx);
+        }
       }
     } finally {
       this.busy = false;
@@ -912,7 +613,9 @@ shift
     setShared("pixel-hq.music", flipPause(shared("pixel-hq.music"), false));
     cx.notify();
     const res = await runPlayer(["resume"], 35000);
-    if (res) setShared("pixel-hq.music", res);
+    if (res) {
+      setShared("pixel-hq.music", res);
+    }
     cx.notify();
   }
 
@@ -1008,7 +711,9 @@ shift
     this.actionBusy = true;
     try {
       const res = await runPlayer(["next"], 20000);
-      if (res) setShared("pixel-hq.music", res);
+      if (res) {
+        setShared("pixel-hq.music", res);
+      }
       if (cx) cx.notify();
     } finally {
       this.actionBusy = false;
@@ -1020,583 +725,60 @@ shift
     this.actionBusy = true;
     try {
       const res = await runPlayer(["prev"], 20000);
-      if (res) setShared("pixel-hq.music", res);
+      if (res) {
+        setShared("pixel-hq.music", res);
+      }
       if (cx) cx.notify();
     } finally {
       this.actionBusy = false;
     }
   }
 
-  renderSetupGuide(t) {
-    const isWindows = this.guideTab === "windows";
-    const isMac = this.guideTab === "macos";
-    const isLinux = this.guideTab === "linux";
-
-    const detectedPlatform = this.platform();
-    const isCurrentOsTab = this.guideTab === detectedPlatform;
-
-    const primaryCmd = isWindows
-      ? "winget install Gyan.FFmpeg"
-      : isMac
-      ? "brew install python ffmpeg"
-      : "sudo apt install ffmpeg";
-
-    const pmLabel = isWindows ? "winget" : isMac ? "brew" : "apt";
-
-    const setup = shared(SETUP_KEY);
-    const isInstalling = Boolean(setup?.installing);
-    const installMsg = setup?.logPath ? setup.msg : this.installMsg || setup?.msg;
-
-    const copyBtn = (cmd, label) => {
-      const isCopied = this.copiedCmd === cmd;
-      return h_flex()
-        .relative()
-        .h(22)
-        .px(8)
-        .items_center()
-        .children(box(isCopied ? "#a6e3a1" : "#45475a", isCopied ? "#a6e3a122" : "#313244", "#11111b"))
-        .cursor_pointer()
-        .hover((s) => s.text_color("#ffffff"))
-        .on_click((_e, cx) => {
-          cx.write_to_clipboard(cmd);
-          this.copiedCmd = cmd;
-          cx.notify();
-          cx.timer.after(2000, () => {
-            if (this.copiedCmd === cmd) {
-              this.copiedCmd = null;
-              cx.notify();
-            }
-          });
-        })
-        .child(
-          div()
-            .font_family(MONO)
-            .font_bold()
-            .text_size(9)
-            .text_color(isCopied ? "#a6e3a1" : "#cdd6f4")
-            .child(isCopied ? "COPIED" : label || "COPY"),
-        );
-    };
-
-    const cmdBox = (cmd) =>
-      h_flex()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .p(6)
-        .bg("#181825")
-        .border_1()
-        .border_color("#45475a")
-        .child(div().font_family(MONO).text_size(11).text_color("#a6e3a1").child(cmd))
-        .child(copyBtn(cmd));
-
-    return v_flex()
-      .track_focus(this.handle)
-      .on_key_down((e, cx) => {
-        if (e.key === "escape") {
-          closeOverlay(props()?.overlay);
-          cx.stop_propagation();
+  async toggleAutoNext(cx) {
+    if (this.autoNextBusy) return;
+    this.autoNextBusy = true;
+    const curMusic = shared("pixel-hq.music") || { playing: false, status: "idle", title: "", url: "" };
+    const nextEnabled = !(curMusic.autoNext ?? this.autoNext ?? this.depStatus?.autoNext ?? true);
+    this.autoNext = nextEnabled;
+    setShared("pixel-hq.music", { ...curMusic, autoNext: nextEnabled });
+    if (cx) cx.notify();
+    try {
+      const res = await runPlayer(["auto-next", nextEnabled ? "true" : "false"], 4000);
+      if (res) {
+        if (typeof res.autoNext === "boolean") this.autoNext = res.autoNext;
+        const latest = shared("pixel-hq.music") || {};
+        if (res.status === "ok") {
+          setShared("pixel-hq.music", { ...latest, autoNext: this.autoNext });
+        } else {
+          setShared("pixel-hq.music", { ...latest, ...res });
         }
-      })
-      .size_full()
-      .min_h(0)
-      .relative()
-      .children(box("#45475a", "#181825", "#11111b"))
-      .child(
-        v_flex()
-          .relative()
-          .size_full()
-          .p(12)
-          .gap(10)
-          .font_family(MONO)
-          .text_color(t.foreground)
-          .child(
-            h_flex()
-              .w_full()
-              .pb(6)
-              .border_b(1)
-              .border_color("#313244")
-              .items_center()
-              .justify_between()
-              .child(
-                h_flex()
-                  .gap(8)
-                  .items_center()
-                  .child(svg("mods/company-status/boombox.svg").size(15))
-                  .child(
-                    v_flex()
-                      .gap(1)
-                      .child(div().font_family(MONO).font_bold().text_size(12).text_color("#cdd6f4").child("AUDIO ENGINE SETUP"))
-                      .child(div().text_size(9.5).text_color(t.dim).child("FFplay or MPV required for native audio streaming"))
-                  )
-              )
-              .child(
-                h_flex()
-                  .relative()
-                  .h(22)
-                  .px(8)
-                  .items_center()
-                  .cursor_pointer()
-                  .children(box("#45475a", "#313244", "#11111b"))
-                  .hover((s) => s.text_color("#ffffff"))
-                  .on_click(() => closeOverlay(props()?.overlay))
-                  .child(
-                    div()
-                      .text_size(9.5)
-                      .font_bold()
-                      .font_family(MONO)
-                      .text_color("#a6adc8")
-                      .child("ESC"),
-                  ),
-              ),
-          )
-      .child(
-        h_flex()
-          .w_full()
-          .p(3)
-          .bg("#11111b")
-          .border_1()
-          .border_color("#313244")
-          .gap(4)
-          .child(
-            h_flex()
-              .flex_1()
-              .h(28)
-              .items_center()
-              .justify_center()
-              .when(isMac, (el) => el.bg("#313244").border_1().border_color("#cba6f7"))
-              .cursor_pointer()
-              .text_size(11)
-              .font_semibold()
-              .text_color(isMac ? "#cba6f7" : t.dim)
-              .on_click((_e, cx) => {
-                this.guideTab = "macos";
-                cx.notify();
-              })
-              .child("macOS (brew)")
-          )
-          .child(
-            h_flex()
-              .flex_1()
-              .h(28)
-              .items_center()
-              .justify_center()
-              .when(isWindows, (el) => el.bg("#313244").border_1().border_color("#89b4fa"))
-              .cursor_pointer()
-              .text_size(11)
-              .font_semibold()
-              .text_color(isWindows ? "#89b4fa" : t.dim)
-              .on_click((_e, cx) => {
-                this.guideTab = "windows";
-                cx.notify();
-              })
-              .child("Windows (winget)")
-          )
-          .child(
-            h_flex()
-              .flex_1()
-              .h(28)
-              .items_center()
-              .justify_center()
-              .when(isLinux, (el) => el.bg("#313244").border_1().border_color("#a6e3a1"))
-              .cursor_pointer()
-              .text_size(11)
-              .font_semibold()
-              .text_color(isLinux ? "#a6e3a1" : t.dim)
-              .on_click((_e, cx) => {
-                this.guideTab = "linux";
-                cx.notify();
-              })
-              .child("Linux (apt / dnf)")
-          )
-      )
-      .child(
-        v_flex()
-          .w_full()
-          .flex_1()
-          .p(12)
-          .bg("#11111b")
-          .border_1()
-          .border_color("#313244")
-          .gap(10)
-          .when(isWindows, (el) =>
-            el
-              .child(
-                v_flex()
-                  .gap(4)
-                  .child(div().font_bold().text_size(11.5).text_color("#89b4fa").child("1. Required: Audio Engine (Direct Streams & Radio)"))
-                  .child(div().text_size(10.5).text_color(t.muted).child("Install FFmpeg (includes ffplay) via Windows Package Manager:"))
-                  .child(cmdBox("winget install Gyan.FFmpeg"))
-                  .child(div().text_size(9.5).text_color(t.dim).child("Or with Chocolatey: choco install ffmpeg · Or Scoop: scoop install ffmpeg"))
-              )
-              .child(
-                v_flex()
-                  .gap(4)
-                  .child(div().font_bold().text_size(11.5).text_color("#cba6f7").child("2. Optional: Extractor (YouTube & SoundCloud)"))
-                  .child(div().text_size(10.5).text_color(t.muted).child("yt-dlp is required only for extracting YouTube and SoundCloud streams:"))
-                  .child(cmdBox("winget install yt-dlp"))
-              )
-          )
-          .when(isMac, (el) =>
-            el
-              .child(
-                v_flex()
-                  .gap(4)
-                  .child(div().font_bold().text_size(11.5).text_color("#cba6f7").child("1. Required: Audio Engine (Direct Streams & Radio)"))
-                  .child(div().text_size(10.5).text_color(t.muted).child("Install Python and FFmpeg with Homebrew:"))
-                  .child(cmdBox("brew install python ffmpeg"))
-              )
-              .child(
-                v_flex()
-                  .gap(4)
-                  .child(div().font_bold().text_size(11.5).text_color("#89b4fa").child("2. Optional: Extractor (YouTube & SoundCloud)"))
-                  .child(div().text_size(10.5).text_color(t.muted).child("Install yt-dlp via Homebrew:"))
-                  .child(cmdBox("brew install yt-dlp"))
-              )
-          )
-          .when(isLinux, (el) =>
-            el
-              .child(
-                v_flex()
-                  .gap(4)
-                  .child(div().font_bold().text_size(11.5).text_color("#a6e3a1").child("1. Required: Audio Engine (Direct Streams & Radio)"))
-                  .child(div().text_size(10.5).text_color(t.muted).child("Install FFmpeg via your system package manager:"))
-                  .child(cmdBox("sudo apt install ffmpeg"))
-                  .child(div().text_size(9.5).text_color(t.dim).child("Fedora: sudo dnf install ffmpeg · Arch: sudo pacman -S ffmpeg"))
-              )
-              .child(
-                v_flex()
-                  .gap(4)
-                  .child(div().font_bold().text_size(11.5).text_color("#89b4fa").child("2. Optional: Extractor (YouTube & SoundCloud)"))
-                  .child(div().text_size(10.5).text_color(t.muted).child("Install yt-dlp via pip or package manager:"))
-                  .child(cmdBox("pip install yt-dlp"))
-              )
-          )
-      )
-      .child(
-        v_flex()
-          .w_full()
-          .gap(8)
-          .when(Boolean(installMsg), (el) =>
-            el.child(
-              v_flex()
-                .w_full()
-                .px(10)
-                .py(6)
-                .bg("#f9e2af22")
-                .border_1()
-                .border_color("#f9e2af44")
-                .gap(6)
-                .child(div().text_size(10.5).font_medium().text_color("#f9e2af").truncate().child(installMsg))
-                .when(Boolean(setup?.logPath), (row) => row.child(this.renderInstallProgress(setup)))
-            )
-          )
-          .child(
-            h_flex()
-              .w_full()
-              .items_center()
-              .justify_between()
-              .child(
-                h_flex()
-                  .gap(6)
-                  .items_center()
-                  .child(
-                    div()
-                      .h(28)
-                      .px(10)
-                      .when(isCurrentOsTab, (el) =>
-                        el
-                          .bg(isInstalling ? "#45475a" : "#89b4fa")
-                          .text_color(isInstalling ? "#cdd6f4" : "#11111b")
-                          .cursor_pointer()
-                          .hover((s) => s.opacity(0.88))
-                          .on_click((_e, cx) => cx.spawn((cx) => this.runAutoInstall(this.guideTab, cx)))
-                      )
-                      .when(!isCurrentOsTab, (el) =>
-                        el
-                          .bg("#313244")
-                          .border_1()
-                          .border_color("#45475a")
-                          .text_color(t.dim)
-                          .tooltip(`Auto-install is only available on ${this.guideTab}`)
-                      )
-                      .flex()
-                      .items_center()
-                      .font_bold()
-                      .text_size(11)
-                      .child(isInstalling ? `⏳ Installing (${pmLabel})...` : `⚡ Auto-Install (${pmLabel})`)
-                  )
-                  .child(
-                    div()
-                      .h(28)
-                      .px(9)
-                      .when(isCurrentOsTab, (el) =>
-                        el
-                          .bg("#313244")
-                          .border_1()
-                          .border_color("#45475a")
-                          .text_color("#cdd6f4")
-                          .cursor_pointer()
-                          .hover((s) => s.bg("#45475a"))
-                          .on_click((_e, cx) => this.openTerminal(this.guideTab, cx))
-                      )
-                      .when(!isCurrentOsTab, (el) =>
-                        el
-                          .bg("#24273a")
-                          .border_1()
-                          .border_color("#313244")
-                          .text_color(t.dim)
-                      )
-                      .flex()
-                      .items_center()
-                      .text_size(11)
-                      .font_semibold()
-                      .child("🖥️ Open Terminal")
-                  )
-                  .child(
-                    div()
-                      .h(28)
-                      .px(9)
-                      .bg("#313244")
-                      .border_1()
-                      .border_color("#45475a")
-                      .cursor_pointer()
-                      .flex()
-                      .items_center()
-                      .text_size(11)
-                      .font_semibold()
-                      .text_color("#cdd6f4")
-                      .hover((s) => s.bg("#45475a"))
-                      .on_click((_e, cx) => cx.spawn((cx) => this.checkDeps(cx)))
-                      .child("🔄 Re-check")
-                  )
-              )
-              .child(
-                div()
-                  .cursor_pointer()
-                  .px(6)
-                  .py(4)
-                  .border_1()
-                  .border_color("#313244")
-                  .text_size(10.5)
-                  .font_family(MONO)
-                  .text_color(t.dim)
-                  .hover((s) => s.text_color(t.foreground))
-                  .on_click((_e, cx) => {
-                    this.showGuide = false;
-                    cx.notify();
-                  })
-                  .child("Skip →")
-              )
-          )
-      )
-  );
+      }
+    } finally {
+      this.autoNextBusy = false;
+      if (cx) cx.notify();
+    }
   }
 
+  renderSetupGuide(t) {
+    return renderSetupGuide(this, t);
+  }
   renderSearchResults(t, music) {
-    const isPlaying = Boolean(music.playing);
-    const results = Array.isArray(this.searchResults) ? this.searchResults : [];
-    const sourceLabel = this.searchSource === "soundcloud" ? "SOUNDCLOUD" : "YOUTUBE";
-    const headerText = this.searching
-      ? `SEARCHING ${sourceLabel}...`
-      : `SEARCH RESULTS (${results.length}) · ${sourceLabel}`;
-
-    return v_flex()
-      .flex_1()
-      .min_h(0)
-      .w_full()
-      .gap(4)
-      .child(
-        h_flex()
-          .w_full()
-          .items_center()
-          .justify_between()
-          .child(
-            div()
-              .font_family(MONO)
-              .text_size(9.5)
-              .font_bold()
-              .text_color("#89b4fa")
-              .child(headerText)
-          )
-          .child(
-            div()
-              .id("btn-clear-search")
-              .cursor_pointer()
-              .px(5)
-              .py(1)
-              .bg("#313244")
-              .border_1()
-              .border_color("#45475a")
-              .text_size(9)
-              .font_family(MONO)
-              .font_bold()
-              .text_color("#a6adc8")
-              .hover((s) => s.bg(t.hover))
-              .on_click((_e, cx) => this.clearSearch(cx))
-              .child("× CLEAR")
-          )
-      )
-      .when(this.searching, (el) =>
-        el.child(
-          h_flex()
-            .w_full()
-            .p(12)
-            .bg("#11111b")
-            .border_1()
-            .border_color("#313244")
-            .items_center()
-            .gap(8)
-            .child(div().text_size(11).child("⏳"))
-            .child(div().text_size(10.5).text_color("#cdd6f4").child(`Searching ${sourceLabel}...`))
-        )
-      )
-      .when(!this.searching && results.length === 0, (el) =>
-        el.child(
-          h_flex()
-            .w_full()
-            .p(12)
-            .bg("#11111b")
-            .border_1()
-            .border_color("#313244")
-            .items_center()
-            .child(
-              div()
-                .text_size(10.5)
-                .text_color(t.dim)
-                .child("No songs found. Try another keyword or switch YT / SC.")
-            )
-        )
-      )
-      .when(!this.searching && results.length > 0, (el) =>
-        el.child(
-          v_flex()
-            .id("search-results-list")
-            .flex_1()
-            .min_h(0)
-            .min_w(0)
-            .w_full()
-            .gap(4)
-            .overflow_y_scrollbar()
-            .children(
-              results.map((item, idx) => {
-                const active = music.url === item.url;
-                const selected = this.selectedSearchIdx === idx;
-                const isSc = item.source === "soundcloud";
-                const badgeText = isSc ? "SC" : "YT";
-                const badgeColor = isSc ? "#fab387" : "#f38ba8";
-                const subtitle = item.uploader || (isSc ? "SoundCloud" : "YouTube");
-                const durText = item.isLive ? "LIVE" : item.duration > 0 ? formatTime(item.duration) : "";
-
-                return h_flex()
-                  .id(`search-row-${idx}-${item.id}`)
-                  .w_full()
-                  .h(38)
-                  .px(8)
-                  .gap(7)
-                  .items_center()
-                  .justify_between()
-                  .bg(active ? "#313244" : selected ? "#26283a" : "#11111b")
-                  .border_1()
-                  .border_color(active ? "#89b4fa" : selected ? "#cba6f7" : "#313244")
-                  .cursor_pointer()
-                  .hover((s) => s.border_color("#89b4fa"))
-                  .on_click((_e, cx) => {
-                    this.selectedSearchIdx = idx;
-                    this.play(item.url, item.title, cx);
-                  })
-                  .child(
-                    h_flex()
-                      .gap(6)
-                      .items_center()
-                      .min_w(0)
-                      .flex_1()
-                      .child(
-                        div()
-                          .px(4)
-                          .py(0.5)
-                          .flex_shrink_0()
-                          .bg(`${badgeColor}22`)
-                          .border_1()
-                          .border_color(`${badgeColor}55`)
-                          .text_size(8)
-                          .font_family(MONO)
-                          .font_bold()
-                          .text_color(badgeColor)
-                          .child(badgeText)
-                      )
-                      .child(
-                        v_flex()
-                          .gap(1)
-                          .min_w(0)
-                          .flex_1()
-                          .child(
-                            div()
-                              .font_bold()
-                              .text_size(10.5)
-                              .text_color(active ? "#89b4fa" : selected ? "#ffffff" : t.foreground)
-                              .truncate()
-                              .child(item.title)
-                          )
-                          .child(
-                            div()
-                              .text_size(8.5)
-                              .font_family(MONO)
-                              .text_color(t.dim)
-                              .truncate()
-                              .child(subtitle)
-                          )
-                      )
-                  )
-                  .child(
-                    h_flex()
-                      .gap(6)
-                      .items_center()
-                      .flex_shrink_0()
-                      .when(Boolean(durText), (right) =>
-                        right.child(
-                          div()
-                            .px(4)
-                            .py(0.5)
-                            .bg(item.isLive ? "#f38ba822" : "#181825")
-                            .border_1()
-                            .border_color(item.isLive ? "#f38ba855" : "#313244")
-                            .text_size(8)
-                            .font_family(MONO)
-                            .font_bold()
-                            .text_color(item.isLive ? "#f38ba8" : t.dim)
-                            .child(durText)
-                        )
-                      )
-                      .child(
-                        div()
-                          .px(5)
-                          .py(1)
-                          .bg(active && isPlaying ? "#a6e3a122" : "#181825")
-                          .border_1()
-                          .border_color(active && isPlaying ? "#a6e3a1" : "#313244")
-                          .text_size(8.5)
-                          .font_family(MONO)
-                          .font_bold()
-                          .text_color(active && isPlaying ? "#a6e3a1" : "#cdd6f4")
-                          .child(active && isPlaying ? "● PLAYING" : "▶ PLAY")
-                      )
-                  );
-              })
-            )
-        )
-      );
+    return renderSearchResults(this, t, music);
   }
-
   render() {
     const t = theme();
-    if (this.showGuide && (!this.depStatus || !this.depStatus.has_player)) {
+    if (this.showGuide) {
       return this.renderSetupGuide(t);
     }
 
     const setup = shared(SETUP_KEY);
     const installMsg = setup?.logPath ? setup.msg : this.installMsg || setup?.msg;
     const music = shared("pixel-hq.music") ?? { playing: false, status: "idle", title: "", url: "" };
+    const autoNext = typeof music.autoNext === "boolean"
+      ? music.autoNext
+      : typeof this.depStatus?.autoNext === "boolean"
+      ? this.depStatus.autoNext
+      : Boolean(this.autoNext);
     const isPlaying = Boolean(music.playing);
     const isBuffering = music.status === "buffering" || this.busy;
     const isPaused = music.status === "paused";
@@ -1617,8 +799,11 @@ shift
     const missingYtDlp = Boolean(this.depStatus && !this.depStatus.has_ytdlp);
     const rawError = this.error || this.searchError || music.error;
     const isStalePlayerError = Boolean(this.depStatus?.has_player && rawError && rawError.includes("Neither ffplay nor mpv"));
-    const isStaleYtDlpError = Boolean(this.depStatus?.has_ytdlp && rawError && rawError.includes("yt-dlp"));
+    const isStaleYtDlpError = this.depStatus?.has_ytdlp && needsYtDlp(rawError);
     const activeError = this.volumeError || ((isStalePlayerError || isStaleYtDlpError) ? null : rawError);
+    const needsSetupGuide = missingPlayer || activeError === PLAYER_START_ERROR;
+    const showYtDlpInstall = !this.depStatus?.has_ytdlp && (needsYtDlp(activeError) ||
+      activeError?.startsWith("Could not install yt-dlp.") || activeError?.startsWith("yt-dlp installation timed out."));
     const isMusicHidden = isMusicBoxHidden();
     const inputVal = this.urlInput?.value?.()?.trim() || "";
     const isUrlInput = Boolean(normalizePlayableUrl(inputVal));
@@ -1628,8 +813,8 @@ shift
       : this.busy
       ? "STARTING..."
       : isUrlInput || !inputVal
-      ? "▶ PLAY"
-      : "🔍 SEARCH";
+      ? "PLAY"
+      : "SEARCH";
     const actionDisabled = this.searching || this.busy;
 
     return v_flex()
@@ -1721,7 +906,7 @@ shift
                           this.showGuide = true;
                           cx.notify();
                         })
-                        .child("⚠️ SETUP GUIDE")
+                        .child("SETUP GUIDE")
                     )
                   )
               )
@@ -1865,12 +1050,18 @@ shift
                   .hover((s) => s.opacity(0.88))
                   .on_click((_e, cx) => this.submitInput(cx))
                   .child(
-                    div()
-                      .font_bold()
-                      .font_family(MONO)
-                      .text_size(10)
-                      .text_color(actionDisabled ? "#cdd6f4" : "#11111b")
-                      .child(actionLabel),
+                    h_flex()
+                      .gap(5)
+                      .items_center()
+                      .child(svg(`mods/company-music/${this.searching || this.busy ? "hourglass" : isUrlInput || !inputVal ? "play" : "search"}.svg`).size(12).text_color(actionDisabled ? "#cdd6f4" : "#11111b"))
+                      .child(
+                        div()
+                          .font_bold()
+                          .font_family(MONO)
+                          .text_size(10)
+                          .text_color(actionDisabled ? "#cdd6f4" : "#11111b")
+                          .child(actionLabel),
+                      ),
                   ),
               )
               .child(
@@ -1925,10 +1116,10 @@ shift
               h_flex()
                 .gap(6)
                 .items_center()
-                .child(div().text_size(10).child(this.installing ? "⏳" : "⚠️"))
+                .child(svg(`mods/company-music/${this.installing ? "hourglass" : "warning"}.svg`).size(12).text_color(this.installing ? "#f9e2af" : "#f38ba8"))
                 .child(div().font_bold().text_size(10.5).text_color(this.installing ? "#f9e2af" : "#f38ba8").child(this.installing ? "INSTALLING AUDIO EXTRACTOR..." : this.searchError && !this.error && !music.error ? "SEARCH NOTICE" : "AUDIO PLAYER ERROR"))
                 .child(div().flex_1())
-                .when(Boolean((activeError && activeError.includes("yt-dlp")) || this.installing), (headEl) =>
+                .when(Boolean(showYtDlpInstall || this.installing), (headEl) =>
                   headEl.child(
                     div()
                       .when(this.installing, (b) =>
@@ -1956,11 +1147,11 @@ shift
                           .text_color("#89b4fa")
                           .hover((s) => s.bg("#89b4fa44"))
                           .on_click((_e, cx) => cx.spawn((cx) => this.installYtDlpOnly(cx)))
-                          .child("⚡ INSTALL YT-DLP")
+                          .child("INSTALL YT-DLP")
                       )
                   )
                 )
-                .when(missingPlayer && !this.installing, (headEl) =>
+                .when(needsSetupGuide && !this.installing, (headEl) =>
                   headEl.child(
                     div()
                       .cursor_pointer()
@@ -2013,57 +1204,74 @@ shift
                   .gap(6)
                   .items_center()
                   .child(
-                    div()
-                      .font_family(MONO)
-                      .text_size(10)
-                      .font_bold()
-                      .text_color("#585b70")
-                      .child("(◎) ══════════ (◎)")
+                    h_flex().gap(6).items_center()
+                      .child(svg("mods/company-music/dot.svg").size(11).text_color("#585b70"))
+                      .child(div().w(64).h(2).bg("#585b70"))
+                      .child(svg("mods/company-music/dot.svg").size(11).text_color("#585b70"))
                   )
               )
               .child(
-                div()
-                  .px(6)
-                  .py(1)
-                  .border_1()
-                  .border_color(
-                    isPlaying
-                      ? "#a6e3a1"
-                      : isBuffering
-                      ? "#f9e2af"
-                      : isPaused
-                      ? "#cba6f7"
-                      : "#313244"
-                  )
-                  .text_size(8.5)
-                  .font_family(MONO)
-                  .font_bold()
-                  .bg(
-                    isPlaying
-                      ? "#a6e3a122"
-                      : isBuffering
-                      ? "#f9e2af22"
-                      : isPaused
-                      ? "#cba6f722"
-                      : "#181825"
-                  )
-                  .text_color(
-                    isPlaying
-                      ? "#a6e3a1"
-                      : isBuffering
-                      ? "#f9e2af"
-                      : isPaused
-                      ? "#cba6f7"
-                      : "#6c7086"
+                h_flex()
+                  .gap(6)
+                  .items_center()
+                  .child(
+                    div()
+                      .id("btn-auto-next")
+                      .cursor_pointer()
+                      .px(6)
+                      .py(1)
+                      .border_1()
+                      .border_color(autoNext ? "#89b4fa" : "#313244")
+                      .bg(autoNext ? "#89b4fa22" : "#181825")
+                      .text_size(8.5)
+                      .font_family(MONO)
+                      .font_bold()
+                      .text_color(autoNext ? "#89b4fa" : "#6c7086")
+                      .hover((s) => s.border_color("#89b4fa").text_color("#cdd6f4"))
+                      .tooltip(autoNext ? "Auto Next: ON · Automatically play next track when current ends" : "Auto Next: OFF · Stop when current track ends")
+                      .on_click((_e, cx) => this.toggleAutoNext(cx))
+                      .child(autoNext ? "AUTO NEXT: ON" : "AUTO NEXT: OFF")
                   )
                   .child(
-                    isPlaying
-                      ? "● PLAYING [STEREO]"
-                      : isBuffering
-                      ? "⏳ BUFFERING..."
-                      : isPaused
-                      ? "⏸ PAUSED"
-                      : "■ STANDBY"
+                    div()
+                      .px(6)
+                      .py(1)
+                      .border_1()
+                      .border_color(
+                        isPlaying
+                          ? "#a6e3a1"
+                          : isBuffering
+                          ? "#f9e2af"
+                          : isPaused
+                          ? "#cba6f7"
+                          : "#313244"
+                      )
+                      .text_size(8.5)
+                      .font_family(MONO)
+                      .font_bold()
+                      .bg(
+                        isPlaying
+                          ? "#a6e3a122"
+                          : isBuffering
+                          ? "#f9e2af22"
+                          : isPaused
+                          ? "#cba6f722"
+                          : "#181825"
+                      )
+                      .text_color(
+                        isPlaying
+                          ? "#a6e3a1"
+                          : isBuffering
+                          ? "#f9e2af"
+                          : isPaused
+                          ? "#cba6f7"
+                          : "#6c7086"
+                      )
+                      .child(
+                        h_flex().gap(4).items_center()
+                          .child(svg(`mods/company-music/${isPlaying ? "dot" : isBuffering ? "hourglass" : isPaused ? "pause" : "stop"}.svg`).size(10))
+                          .child(isPlaying ? "PLAYING [STEREO]" : isBuffering ? "BUFFERING..." : isPaused ? "PAUSED" : "STANDBY")
+                      )
                   )
               )
           )
@@ -2168,12 +1376,9 @@ shift
                     .tooltip("Previous track / station")
                     .on_click((_e, cx) => this.prev(cx))
                     .child(
-                      div()
-                        .text_size(9.5)
-                        .font_family(MONO)
-                        .font_bold()
-                        .text_color("#cdd6f4")
-                        .child("⏮ PREV"),
+                      h_flex().gap(4).items_center()
+                        .child(svg("mods/company-music/prev.svg").size(11).text_color("#cdd6f4"))
+                        .child(div().text_size(9.5).font_family(MONO).font_bold().text_color("#cdd6f4").child("PREV")),
                     ),
                 ),
               )
@@ -2189,12 +1394,9 @@ shift
                     .hover((s) => s.text_color("#ffffff"))
                     .on_click((_e, cx) => this.pause(cx))
                     .child(
-                      div()
-                        .text_size(9.5)
-                        .font_family(MONO)
-                        .font_bold()
-                        .text_color("#cdd6f4")
-                        .child("⏸ PAUSE"),
+                      h_flex().gap(4).items_center()
+                        .child(svg("mods/company-music/pause.svg").size(11).text_color("#cdd6f4"))
+                        .child(div().text_size(9.5).font_family(MONO).font_bold().text_color("#cdd6f4").child("PAUSE")),
                     ),
                 ),
               )
@@ -2206,16 +1408,13 @@ shift
                     .px(9)
                     .items_center()
                     .cursor_pointer()
-                    .children(box("#a6e3a1", "#30383d", "#11111b"))
+                    .children(box("#a6e3a1", "#22362b", "#11111b"))
                     .hover((s) => s.text_color("#ffffff"))
                     .on_click((_e, cx) => this.resume(cx))
                     .child(
-                      div()
-                        .text_size(9.5)
-                        .font_family(MONO)
-                        .font_bold()
-                        .text_color("#a6e3a1")
-                        .child("▶ RESUME"),
+                      h_flex().gap(4).items_center()
+                        .child(svg("mods/company-music/play.svg").size(11).text_color("#a6e3a1"))
+                        .child(div().text_size(9.5).font_family(MONO).font_bold().text_color("#a6e3a1").child("RESUME")),
                     ),
                 ),
               )
@@ -2227,16 +1426,13 @@ shift
                     .px(9)
                     .items_center()
                     .cursor_pointer()
-                    .children(box("#f38ba8", "#3a2c3e", "#11111b"))
+                    .children(box("#f38ba8", "#2a1620", "#11111b"))
                     .hover((s) => s.text_color("#ffffff"))
                     .on_click((_e, cx) => this.stop(cx))
                     .child(
-                      div()
-                        .text_size(9.5)
-                        .font_family(MONO)
-                        .font_bold()
-                        .text_color("#f38ba8")
-                        .child("⏹ STOP"),
+                      h_flex().gap(4).items_center()
+                        .child(svg("mods/company-music/stop.svg").size(11).text_color("#f38ba8"))
+                        .child(div().text_size(9.5).font_family(MONO).font_bold().text_color("#f38ba8").child("STOP")),
                     ),
                 ),
               )
@@ -2253,12 +1449,9 @@ shift
                     .tooltip("Next track / station")
                     .on_click((_e, cx) => this.next(cx))
                     .child(
-                      div()
-                        .text_size(9.5)
-                        .font_family(MONO)
-                        .font_bold()
-                        .text_color("#cdd6f4")
-                        .child("⏭ NEXT"),
+                      h_flex().gap(4).items_center()
+                        .child(svg("mods/company-music/next.svg").size(11).text_color("#cdd6f4"))
+                        .child(div().text_size(9.5).font_family(MONO).font_bold().text_color("#cdd6f4").child("NEXT")),
                     ),
                 ),
               )
@@ -2403,7 +1596,7 @@ shift
                           .font_family(MONO)
                           .font_bold()
                           .text_color(active && isPlaying ? "#a6e3a1" : "#cdd6f4")
-                          .child(active && isPlaying ? "● PLAYING" : "▶ PLAY")
+                          .child(h_flex().gap(3).items_center().child(svg(`mods/company-music/${active && isPlaying ? "dot" : "play"}.svg`).size(9)).child(div().child(active && isPlaying ? "PLAYING" : "PLAY")))
                       );
                   })
                 )

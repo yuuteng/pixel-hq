@@ -57,6 +57,6 @@ Under **Actions → create & publish release**, click **Run workflow**:
   - `manual`: Uses your custom release notes directly.
 - **custom_notes**: Optional header note (when using `gemini` or `github`), or full changelog (when using `manual`).
 - **urgent**: Toggle on to mark with an `[urgent]` banner for high-priority updates.
-- **draft**: Checked by default to create a draft release, giving you a direct link to review and edit the generated notes in GitHub's release editor before publishing. Uncheck to publish and tag immediately.
+- **draft**: Leave unchecked to publish automatically after the workflow prepares the changelog. Check it to save a draft and review the notes in GitHub's release editor.
 
-Set `GEMINI_API_KEY` once under **Settings → Secrets and variables → Actions** to enable plain-English release notes. Pixel HQ takes the version from the published release tag, downloads that commit, and shows the release description in **Changelog**.
+Set `GEMINI_API_KEY` once under **Settings → Secrets and variables → Actions** to enable plain-English release notes. If Gemini cannot generate valid notes, the workflow uses GitHub-generated notes. Pixel HQ takes the version from the published release tag, downloads that commit, and shows the release description in **Changelog**.

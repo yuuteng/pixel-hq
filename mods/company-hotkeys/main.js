@@ -18,7 +18,7 @@ const HOTKEY_CATEGORIES = [
   {
     category: "Workspace Floors",
     items: [
-      { action: "mod.open:company-switcher", name: "Floor Switcher", desc: "Open floor switcher (hold Ctrl and press P repeatedly to cycle)" },
+      { action: "mod.open:company-switcher", name: "Floor Switcher", desc: "Open floor switcher (hold Ctrl and press ` repeatedly to cycle)" },
       { action: "space.next", name: "Next Floor", desc: "Switch to next workspace floor" },
       { action: "space.prev", name: "Previous Floor", desc: "Switch to previous workspace floor" },
       { action: "space.new", name: "New Floor", desc: "Create a new workspace floor" },

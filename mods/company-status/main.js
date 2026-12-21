@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { spaces, panes, focused, agents, theme, run, window, keys, setBadge, openOverlay, shared, setShared, appHome, exec, checking, settings, readTextFile, writeTextFile, notify, layout } from "herdr";
+import { spaces, panes, focused, agents, terminals, theme, run, window, keys, setBadge, openOverlay, shared, setShared, appHome, exec, checking, settings, readTextFile, writeTextFile, notify, layout } from "herdr";
 
 // company-agents commands only reach a shown copy, and it lives in the sidebar, which can be hidden.
 const agentsShown = (node) => !node?.hidden && (node?.content?.mod === "company-agents" || (node?.children ?? []).some(agentsShown));
@@ -16,7 +16,7 @@ async function ensureMusicHotkey(cx) {
   try {
     const home = appHome();
     if (!home) return;
-    const path = `${home}/keys.json`;
+    const path = pathFromAppHome("keys.json", home);
     const raw = await readTextFile(path).catch(() => null);
     if (!raw) return;
     const parsed = JSON.parse(raw);
@@ -55,29 +55,110 @@ function isMusicBoxDisabled() {
 }
 
 let detectedPythonBin = null;
+const PLAYER_BLOB = "c6ae8e75c47e06715df85fdeb4c52dec10225d90";
+const PLAYER_RECOVERY_FILE = `pixel-hq/musicbox/${PLAYER_BLOB}/player.py`;
+
+function pathFromAppHome(path, home = appHome()) {
+  if (/^[a-z]:[\\/]|^\\\\/i.test(home)) {
+    return `${home.replace(/[\\/]+$/, "")}/${path}`.replace(/\//g, "\\");
+  }
+  return `${home.replace(/\/+$/, "")}/${path}`;
+}
+
+// exec() runs in herdr-core's environment, which is not always the window's OS: with WSL active
+// the window reports "windows" while python, ffplay and every path used by exec() live in the distro.
+let hostPlatform = null;
+const hostHomes = new Map();
+
+function windowPlatform() {
+  const platform = window()?.platform;
+  if (platform) return platform;
+  return /^[A-Z]:[\\/]|^\\\\/i.test(appHome()) ? "windows" : null;
+}
+
+async function detectHostPlatform() {
+  if (hostPlatform) return hostPlatform;
+  const result = await exec("uname", ["-s"], { on: null, timeout: 4000 }).catch(() => null);
+  const kernel = result?.code === 0 ? result.stdout.trim() : "";
+  const detected = kernel === "Linux" ? "linux" : kernel === "Darwin" ? "macos" : windowPlatform();
+  if (detected) hostPlatform = detected;
+  return detected;
+}
+
+// appHome() is a Windows path under WSL; programs run by exec() need it as a Linux path.
+function wslMountPath(home) {
+  return `/mnt/${home[0].toLowerCase()}/${home.slice(3).replace(/\\/g, "/")}`;
+}
+
+function isWindowsPath(path) {
+  return /^[a-z]:[\\/]/i.test(path);
+}
+
+// Synchronous: usable once detectHostPlatform() has run, which every dependency check does first.
+function hostAppHomeSync() {
+  const home = appHome();
+  if (!isWindowsPath(home) || hostPlatform === "windows" || !hostPlatform) return home;
+  return hostHomes.get(home) || wslMountPath(home);
+}
+
+async function hostAppHome() {
+  const home = appHome();
+  if (!isWindowsPath(home) || await detectHostPlatform() === "windows") return home;
+  if (!hostHomes.has(home)) {
+    const result = await exec("wslpath", ["-u", home], { on: null, timeout: 4000 }).catch(() => null);
+    hostHomes.set(home, (result?.code === 0 && result.stdout.trim()) || wslMountPath(home));
+  }
+  return hostHomes.get(home);
+}
+
+async function hostPathFromAppHome(path) {
+  return pathFromAppHome(path, await hostAppHome());
+}
+
+async function windowsPythonPaths() {
+  const script = await readTextFile(pathFromAppHome("mods/company-music/find-python.ps1")).catch(() => null);
+  if (!script) return [];
+  const result = await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], { on: null, timeout: 4000 }).catch(() => null);
+  return result?.stdout?.trim().split(/\r?\n/).filter(Boolean) ?? [];
+}
+
+async function probePython(candidates, isWindows) {
+  const platformCheck = isWindows ? " and sys.platform == 'win32'" : "";
+  const script = `import sys; sys.stdout.write('PIXEL_HQ_PYTHON' if sys.version_info >= (3, 7)${platformCheck} else '')`;
+  for (const bin of candidates) {
+    const result = await exec(bin, ["-c", script], { on: null, timeout: 4000 }).catch(() => null);
+    if (result?.code === 0 && result.stdout?.trim().endsWith("PIXEL_HQ_PYTHON")) return bin;
+  }
+  return null;
+}
 
 async function getPythonBin() {
   if (detectedPythonBin) return detectedPythonBin;
-  const script = `${appHome()}/mods/company-music/player.py`;
-  const isWin = window()?.platform === "windows" || appHome().includes(":") || appHome().includes("\\");
-  const isMac = window()?.platform === "macos";
+  const platform = await detectHostPlatform();
+  const isWin = platform === "windows";
+  const isMac = platform === "macos";
   const candidates = isWin ? ["python", "py", "python3"] : ["python3", "python"];
   if (isMac) candidates.unshift("/opt/homebrew/bin/python3", "/usr/local/bin/python3");
-  for (const bin of candidates) {
-    const r = await exec(bin, [script, "check"], { timeout: 4000 }).catch(() => null);
-    if (r?.stdout && r.stdout.includes('"status"')) {
-      detectedPythonBin = bin;
-      return bin;
-    }
+  detectedPythonBin = await probePython(candidates, isWin);
+  if (!detectedPythonBin && isWin) {
+    detectedPythonBin = await probePython(await windowsPythonPaths(), true);
   }
-  return null;
+  return detectedPythonBin;
 }
 
 async function runPlayer(args, timeout = 15000) {
   const bin = await getPythonBin();
   if (!bin) return null;
-  const script = `${appHome()}/mods/company-music/player.py`;
-  const r = await exec(bin, [script, ...args], { timeout }).catch(() => null);
+  const script = await hostPathFromAppHome("mods/company-music/player.py");
+  const options = { on: null, timeout };
+  let r = await exec(bin, [script, ...args], options).catch(() => null);
+  if (/can't open file[^\r\n]*\[Errno 2\]/i.test(r?.stderr || "")) {
+    const source = await readTextFile(pathFromAppHome(PLAYER_RECOVERY_FILE)).catch(() => null);
+    if (source?.startsWith("import ") && source.includes("\ndef cmd_check():") &&
+        source.trimEnd().endsWith('if __name__ == "__main__":\n    main()')) {
+      r = await exec(bin, [await hostPathFromAppHome(PLAYER_RECOVERY_FILE), ...args], options).catch(() => null);
+    }
+  }
   if (!r?.stdout) return null;
   try {
     return JSON.parse(r.stdout.trim().split("\n").pop());
@@ -121,9 +202,17 @@ export default class WorkspaceStatus extends View {
       await ensureMusicHotkey(cx);
     });
     let prevDisabled = isMusicBoxDisabled();
+    let prevChecking = false;
     cx.timer.every(500, (cx) => {
       const curDisabled = isMusicBoxDisabled();
       if (this.showingUpdate && !(shared("pixel-hq.updating")?.expiresAt > Date.now())) cx.notify();
+      const checkingStamp = shared("pixel-hq.checking-update");
+      const checkingNow = Boolean(checkingStamp && Date.now() - checkingStamp < 30000);
+      if (checkingNow !== prevChecking) {
+        prevChecking = checkingNow;
+        cx.notify();
+        return;
+      }
       if (curDisabled !== prevDisabled) {
         prevDisabled = curDisabled;
         cx.notify();
@@ -163,11 +252,12 @@ export default class WorkspaceStatus extends View {
       const music = shared("pixel-hq.music");
       this.polling = true;
       try {
-        const res = await runPlayer(["status"], 15000);
+        const res = await runPlayer(["status"], 25000);
         if (res) {
           if (
             res.playing !== music?.playing ||
             res.status !== music?.status ||
+            res.autoNext !== music?.autoNext ||
             (res.title && res.title !== music?.title) ||
             (res.url && res.url !== music?.url) ||
             res.startTime !== music?.startTime ||
@@ -222,9 +312,9 @@ export default class WorkspaceStatus extends View {
     const mac = window()?.platform === "macos";
     const mod = { cmd: mac ? "⌘" : "Ctrl+", ctrl: mac ? "⌃" : "Ctrl+", shift: mac ? "⇧" : "Shift+", alt: mac ? "⌥" : "Alt+", option: mac ? "⌥" : "Alt+" };
     const all = keys().filter((k) => k.section === "global" && (k.action === "mod.open:company-switcher" || k.action === "mod.open:company-keymap"));
-    const b = all.find((k) => k.keys === "ctrl-p" || k.keys === "cmd-p") ?? all[0];
+    const b = all.find((k) => k.keys === "ctrl-`" || k.keys === "cmd-`") ?? all[0];
     const parts = b && b.keys.endsWith("--") ? [...b.keys.slice(0, -2).split("-"), "-"] : b?.keys.split("-");
-    const key = parts ? parts.map((p) => mod[p.toLowerCase()] ?? p.toUpperCase()).join("") : (mac ? "⌘P" : "Ctrl+P");
+    const key = parts ? parts.map((p) => mod[p.toLowerCase()] ?? p.toUpperCase()).join("") : (mac ? "⌘`" : "Ctrl+`");
     return `${key} Switcher`;
   }
 
@@ -245,8 +335,15 @@ export default class WorkspaceStatus extends View {
     const leadPane = panes().find(p => p.tab === activeTab?.id && p.terminal) ?? focused();
     const currentBranch = space?.branch || leadPane?.branch;
     const list = agents();
+    const placed = new Set(list.map(a => a.address));
+    const blockedSubs = terminals().filter((k) => {
+      if (k.state !== "live" || !k.parent || placed.has(k.address)) return false;
+      const s = k.status?.state ?? k.status;
+      return s === "blocked" || s === "error";
+    }).length;
     const n = (k) => list.filter(a => a.status === k).length;
-    const wants = n("blocked") > 0 ? String(n("blocked")) : null;
+    const blockedCount = n("blocked") + blockedSubs;
+    const wants = blockedCount > 0 ? String(blockedCount) : null;
     if (window()?.platform === "macos" && this.badge !== wants) {
       this.badge = wants;
       try { setBadge(wants); } catch { this.badge = undefined; }
@@ -261,14 +358,14 @@ export default class WorkspaceStatus extends View {
         h_flex().id("update-status-pill").gap(6).items_center().px(7).py(2)
           .bg("#89b4fa").text_color(t.chrome)
           .tooltip("Downloading and installing the Pixel HQ update")
-          .child(div().font_bold().text_size(11).child("⏳ Updating Pixel HQ..."))
+          .child(svg("mods/company-status/hourglass.svg").size(12)).child(div().font_bold().text_size(11).child("Updating Pixel HQ..."))
       ))
       .when(Boolean(!this.showingUpdate && shared("pixel-hq.new-version")), (el) => {
         const upd = shared("pixel-hq.new-version");
         const urgent = Boolean(upd?.isUrgent);
         const pillBg = urgent ? (t.blocked ?? "#f38ba8") : t.accent;
         const verText = upd?.versionLabel ?? `v${upd.version}`;
-        const pillText = urgent ? `⚠️ Urgent update: ${verText}` : `✨ New update: ${verText}`;
+        const pillText = urgent ? `Urgent update: ${verText}` : `New update: ${verText}`;
         const tooltip = `Install Pixel HQ ${verText}`;
         return el.child(
           h_flex().id("update-status-pill").gap(6).items_center().px(7).py(2)
@@ -276,19 +373,25 @@ export default class WorkspaceStatus extends View {
             .tooltip(tooltip)
             .on_click(() => agentsShown(layout())
               ? run("company-agents.update")
-              : openOverlay({ mod: "company-agents", kind: "dialog", frame: "none", width: 0.62, height: 0.84, props: { changelog: true, update: true } }))
+              : openOverlay({ mod: "company-agents", kind: "dialog", frame: "none", width: 680, height: 480, props: { changelog: true, update: true } }))
             .child(div().font_bold().text_size(11).child(pillText))
         );
       })
+      .child(chip(h_flex(), t).id("btn-check-update")
+        .tooltip("Check for a new Pixel HQ release")
+        .on_click(() => agentsShown(layout())
+          ? run("company-agents.checkUpdate")
+          : openOverlay({ mod: "company-agents", kind: "dialog", frame: "none", width: 680, height: 480, props: { changelog: true, checkUpdate: true } }))
+        .child((() => { const stamp = shared("pixel-hq.checking-update"); return stamp && Date.now() - stamp < 30000 ? "CHECKING…" : "CHECK UPDATE"; })()))
       .child(chip(h_flex(), t).id("btn-changelog")
         .tooltip("View Pixel HQ release notes")
-        .on_click(() => openOverlay({ mod: "company-agents", kind: "dialog", frame: "none", width: 0.62, height: 0.84, props: { changelog: true } }))
+        .on_click(() => openOverlay({ mod: "company-agents", kind: "dialog", frame: "none", width: 680, height: 480, props: { changelog: true } }))
         .child("CHANGELOG"))
       .when(n("working") > 0, el => el.child(pill("#89b4fa", `${n("working")} typing`)))
-      .when(n("blocked") > 0, el => el.child(div().id("needs-you-pill").cursor_pointer().px(4).hover(s => s.bg(t.hover))
+      .when(blockedCount > 0, el => el.child(div().id("needs-you-pill").cursor_pointer().px(4).hover(s => s.bg(t.hover))
         .tooltip("Open the needs-you list")
-        .on_click(() => openOverlay({ mod: "company-agents", kind: "popup", frame: "none", width: 340, height: Math.min(440, Math.max(150, 52 + n("blocked") * 56)), props: { needsYou: true } }))
-        .child(pill(t.blocked ?? "#e8744f", `${n("blocked")} ${n("blocked") === 1 ? "needs" : "need"} you`))))
+        .on_click(() => openOverlay({ mod: "company-agents", kind: "popup", frame: "none", width: 340, height: Math.min(440, Math.max(150, 52 + blockedCount * 56)), props: { needsYou: true } }))
+        .child(pill(t.blocked ?? "#e8744f", `${blockedCount} ${blockedCount === 1 ? "needs" : "need"} you`))))
       .when(n("done") > 0, el => el.child(pill(t.done ?? "#8ec07c", `${n("done")} shipped`)))
       .when(list.length - n("working") - n("blocked") - n("done") > 0, el => el.child(pill(t.dim ?? "#9a8f86", `${list.length - n("working") - n("blocked") - n("done")} on break`)))
       .child(div().flex_1())
@@ -320,7 +423,7 @@ export default class WorkspaceStatus extends View {
                   cx.stop_propagation();
                   hideMusicBox(cx);
                 })
-                .child(div().text_size(10).child("⏳"))
+                .child(svg("mods/company-status/hourglass.svg").size(12).text_color("#f9e2af"))
                 .child(div().truncate().text_size(11).font_semibold().child("Installing..."));
             }
             const isPlaying = Boolean(m?.playing);
@@ -340,7 +443,7 @@ export default class WorkspaceStatus extends View {
             const timeText = dur > 0 ? `${formatTime(shownAt)}/${formatTime(dur)}` : formatTime(shownAt);
             const lyric = lyricAt !== null && Array.isArray(m?.lyrics) ? m.lyrics.filter((l) => l[0] <= lyricAt).pop()?.[1] : null;
             if (isPlaying || isPaused || isBuffering) {
-              const playPauseIcon = isPlaying ? "⏸" : "▶";
+              const playPauseIcon = isPlaying ? "pause" : "play";
               const playPauseTooltip = isPlaying ? "Pause" : "Resume";
               return h_flex()
                 .id("btn-music-bar")
@@ -370,7 +473,7 @@ export default class WorkspaceStatus extends View {
                     .hover((s) => s.bg(t.hover).text_color(t.foreground))
                     .tooltip("Previous track / station")
                     .on_click((_e, cx) => this.musicAction("prev", cx))
-                    .child("⏮")
+                    .child(svg("mods/company-status/prev.svg").size(13))
                 )
                 .child(
                   div()
@@ -386,7 +489,7 @@ export default class WorkspaceStatus extends View {
                     .hover((s) => s.bg(t.hover))
                     .tooltip(playPauseTooltip)
                     .on_click((_e, cx) => this.musicAction(isPlaying ? "pause" : "resume", cx))
-                    .child(isBuffering ? "⏳" : playPauseIcon)
+                    .child(isBuffering ? svg("mods/company-status/hourglass.svg").size(13).text_color("#f9e2af") : svg(`mods/company-status/${playPauseIcon}.svg`).size(13).text_color(isPlaying ? "#a6e3a1" : "#89b4fa"))
                 )
                 .child(
                   div()
@@ -402,7 +505,7 @@ export default class WorkspaceStatus extends View {
                     .hover((s) => s.bg(t.hover))
                     .tooltip("Stop playback")
                     .on_click((_e, cx) => this.musicAction("stop", cx))
-                    .child("⏹")
+                    .child(svg("mods/company-status/stop.svg").size(12))
                 )
                 .child(
                   div()
@@ -418,7 +521,7 @@ export default class WorkspaceStatus extends View {
                     .hover((s) => s.bg(t.hover).text_color(t.foreground))
                     .tooltip("Next track / station")
                     .on_click((_e, cx) => this.musicAction("next", cx))
-                    .child("⏭")
+                    .child(svg("mods/company-status/next.svg").size(13))
                 )
                 .child(
                   h_flex()

@@ -52,6 +52,10 @@ public class WinUtil {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 }
 "@
 $p = Get-Process -Name herdr,herdr-app -ErrorAction SilentlyContinue | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1
@@ -59,6 +63,16 @@ if (-not $p) { throw "No Herdr window found" }
 if ([WinUtil]::IsIconic($p.MainWindowHandle)) { [void][WinUtil]::ShowWindow($p.MainWindowHandle, 9) }
 [void](New-Object -ComObject WScript.Shell).AppActivate($p.Id)
 [void][WinUtil]::SetForegroundWindow($p.MainWindowHandle)
+[void][WinUtil]::BringWindowToTop($p.MainWindowHandle)
+if ([WinUtil]::GetForegroundWindow() -ne $p.MainWindowHandle) {
+    $fgPid = 0
+    $fgThread = [WinUtil]::GetWindowThreadProcessId([WinUtil]::GetForegroundWindow(), [ref]$fgPid)
+    $thisThread = [WinUtil]::GetCurrentThreadId()
+    [void][WinUtil]::AttachThreadInput($fgThread, $thisThread, $true)
+    [void][WinUtil]::BringWindowToTop($p.MainWindowHandle)
+    [void][WinUtil]::SetForegroundWindow($p.MainWindowHandle)
+    [void][WinUtil]::AttachThreadInput($fgThread, $thisThread, $false)
+}
 if ([WinUtil]::GetForegroundWindow() -ne $p.MainWindowHandle) { throw "Herdr could not be focused" }
 """
 run_ps(ps_focus)
@@ -79,8 +93,8 @@ def send_esc():
 # Ensure clean state
 send_esc()
 
-print("  2. Testing Floor Switcher modal (Ctrl+P)...")
-send_key('^p')
+print("  2. Testing Floor Switcher modal (Ctrl+`)...")
+send_key('^`')
 time.sleep(0.3)
 send_esc()
 print("     ✓ Floor Switcher opened and dismissed cleanly.")

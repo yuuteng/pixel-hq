@@ -1,5 +1,5 @@
 // Runs the real shell script that setupClaude / setupAntigravity build in
-// mods/company-agents/main.js, against a throwaway HOME, and checks that it
+// mods/company-agents/integrations.js, against a throwaway HOME, and checks that it
 // really writes the statusLine entry. A syntax error in the embedded Python
 // makes the script fail silently (stderr is discarded), so it has to be run.
 const assert = require("node:assert");
@@ -8,16 +8,16 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 
-const mainJs = fs.readFileSync(path.join(__dirname, "..", "mods", "company-agents", "main.js"), "utf8");
+const integrationsJs = fs.readFileSync(path.join(__dirname, "..", "mods", "company-agents", "integrations.js"), "utf8");
 
 // Returns the value of the `const sh = ...;` string built inside the given method.
 function extractSh(method) {
-  const start = mainJs.indexOf(`async ${method}(cx) {`);
+  const start = integrationsJs.indexOf(`export async function ${method}(self, cx) {`);
   assert.ok(start >= 0, `${method} not found`);
-  const from = mainJs.indexOf("const sh = ", start) + "const sh = ".length;
-  const end = mainJs.indexOf(";\n    const ps = ", from);
+  const from = integrationsJs.indexOf("const sh = ", start) + "const sh = ".length;
+  const end = integrationsJs.indexOf(";\n  const ps = ", from);
   assert.ok(from > "const sh = ".length && end > from, `${method}: could not locate the sh string`);
-  return new Function(`return (${mainJs.slice(from, end)});`)();
+  return new Function(`return (${integrationsJs.slice(from, end)});`)();
 }
 
 function run(method, relDir, extra) {

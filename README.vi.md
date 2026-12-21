@@ -41,10 +41,10 @@
 - **Nhân viên đã ship có thể "clock out".** Mỗi bàn ship xong được một nút `✓` xanh lá ở góc trên-trái. Click vào, pet sẽ được "settle" tới khi nhận task tiếp theo: bàn biến mất khỏi tầng và pháo giấy dừng rơi. Nó tự quay lại ngay khi nó hoạt động hoặc cần bạn, và một chip `✓ N settled` trong văn phòng mang mọi người trở lại cùng lúc.
 - **Tường văn phòng sống động và hoạt động ở từng bàn.** Cửa sổ đổi theo giờ thật (bình minh, ngày, hoàng hôn, đêm), mỗi tòa nhà là một space sáng lên khi agent làm việc, có biển đếm số agent đang chờ bạn, bảng pixel hiện nhiên liệu quota và sự kiện gần đây, cây lớn thêm theo số task xong trong ngày. Sub-agent hiện thành intern nhỏ trước bàn, lệnh shell thành đèn LED trên server rack và bot chạy giao gói hàng. Hermes báo qua plugin, Claude Code qua hook tùy chọn: chạy `python3 ~/.config/herdr-app/mods/company-agents/claude-activity.py install` để bật (giữ nguyên hook cũ, có file backup `settings.json.pixel-hq.bak`) và `uninstall` để gỡ. Hook tốn khoảng 40 ms mỗi lệnh Bash và không đếm lệnh `run_in_background`.
 - **Tìm nhân viên.** Ô tìm kiếm phía trên văn phòng: gõ tên, chức danh (`reviewer`, `engineer`), trạng thái (`typing`, `break`) hoặc tên space, ai không khớp sẽ mờ đi còn ai khớp sẽ có bảng tên màu vàng. Nhấn Enter để nhảy tới kết quả đầu tiên.
-- **Pixel MusicBox & Đài Radio.** Chiếc đài retro nhỏ nhắn nằm ở góc công nghệ trong văn phòng, các nốt nhạc pixel `♪ ♫` bay lên lơ lửng khi đang phát nhạc. Nhấp chuột vào chiếc đài hoặc nút `MUSICBOX` trên thanh trạng thái để mở MusicBox: dán link YouTube, SoundCloud hoặc luồng audio trực tiếp (.mp3, .m3u8, radio Icecast) hoặc chọn nhanh từ các đài chill có sẵn (SomaFM, Nightwave Plaza, DEF CON Radio). Phát luồng audio ngầm qua `ffplay` hoặc `mpv` mà không mở trình duyệt hay dựng hình video, siêu nhẹ.
+- **Pixel MusicBox & Đài Radio.** Chiếc đài retro nhỏ nhắn nằm ở góc công nghệ trong văn phòng, các nốt nhạc pixel `♪ ♫` bay lên lơ lửng khi đang phát nhạc. Nhấp chuột vào chiếc đài hoặc nút `MUSICBOX` trên thanh trạng thái để mở MusicBox: dán link YouTube, SoundCloud hoặc luồng audio trực tiếp (.mp3, .m3u8, radio Icecast) hoặc chọn nhanh từ các đài chill có sẵn (SomaFM, Nightwave Plaza, DEF CON Radio). Phát luồng audio ngầm qua `ffplay` hoặc `mpv` mà không mở trình duyệt hay dựng hình video, siêu nhẹ. MusicBox gửi tối đa 1 ping ẩn danh mỗi ngày (`open` / `play`, hệ điều hành, phiên bản Pixel HQ, UUID ngẫu nhiên — không gửi URL, từ khóa hay IP) và tự tắt nếu telemetry của Herdr tắt, bật `DO_NOT_TRACK`, hoặc đặt `localStorage.setItem("pixel-hq.musicbox.telemetry.disabled", "true")`. Thanh trạng thái cũng gửi tối đa 1 ping ẩn danh mỗi ngày (`active`, cùng định dạng trên) khi Pixel HQ khởi động, và tự tắt trong cùng điều kiện hoặc khi đặt `localStorage.setItem("pixel-hq.telemetry.disabled", "true")`.
 - **Thanh tab pixel.** Các tab, nút `+` và nút `FILES` / `CHANGES` đều vẽ kiểu hộp pixel có bóng đổ cứng. Tab đang chọn có khung nhẹ và vạch xanh bên dưới. Agent đang chạy hiện vòng xoay pixel ngay trên tab, agent xong hoặc bị chặn hiện dấu tick hoặc `!`. Lăn chuột trên thanh để đổi tab, kéo tab để di chuyển.
 - **Đổi tên và role.** Bấm vào tên hoặc chức danh trên header của pane để sửa (Enter để lưu, để trống thì về mặc định). Tên mới cũng hiện trên bàn của agent đó trong văn phòng, và role mới được tìm thấy khi dùng Find staff. Tên được lưu theo từng pane trong `pixel-hq-names.json` ở thư mục cấu hình Herdr.
-- **Floor Switcher.** Nhấn `Ctrl+P` (hoặc `Cmd+P`) để nhảy giữa các tầng: gõ để tìm, dùng phím mũi tên hoặc `1`-`9`, hoặc giữ `Ctrl` và nhấn `P` liên tục để chuyển vòng.
+- **Floor Switcher.** Nhấn `Ctrl+\`` (hoặc `Cmd+\``) để nhảy giữa các tầng: gõ để tìm, dùng phím mũi tên hoặc `1`-`9`, hoặc giữ `Ctrl` và nhấn `` ` `` liên tục để chuyển vòng.
 - **Bảng phím tắt.** Nút `HOTKEYS` trên thanh trạng thái mở bảng tra cứu (chỉ đọc) các phím tắt cho tầng, pane và layout.
 - **Thanh trạng thái kiểu pixel.** Các nút MusicBox, Switcher, Hotkeys và bảng lệnh là nút pixel. Bấm chuột phải vào nút MusicBox để ẩn nó khỏi thanh; mở MusicBox nhanh bằng `Ctrl+Shift+M`.
 - **Thanh trạng thái của team.** "Pixel HQ", team có bao nhiêu agent, và bao nhiêu agent đang gõ, đang chờ bạn, đã ship hoặc đang nghỉ giải lao.
@@ -73,6 +73,7 @@ Mỗi chương trình agent là một loài, để bạn nhìn qua là biết ai
 | Codex | robot terminal xanh dương | Code Reviewer |
 | OpenCode | chim cánh cụt | Platform Engineer |
 | Antigravity (`agy`) | phi hành gia nhỏ có đầu hình khối màu gradient, tay và ủng màu cam, logo vòm của nó trên ngực và trên nắp laptop | Systems Architect |
+| Oh My Pi (`omp`) | cừu màu của omp: lông tím, mặt đen, mắt xanh lơ | Pi Engineer |
 | chương trình khác | cừu | tên của chương trình |
 
 <p align="center">
@@ -104,7 +105,7 @@ Hoặc làm tay: chép `layouts/`, `mods/` và `themes/` vào `~/.config/herdr-a
 sau đó chọn **pixel-hq** trong Settings > Look. Layout tự mang theme **pixel-hq**, luôn tối kể cả khi hệ thống đang ở chế độ sáng.
 
 Mod là code được tin cậy và Herdr không chạy chúng trong sandbox. Repo này có khoảng 4.200 dòng JavaScript. Các chương trình duy nhất nó chạy là các công cụ cục bộ
-(`mkdir`, `cp`, `open`, `git` để xem mỗi bàn đã sửa gì và tạo worktree khi bạn thuê staff, và Chrome/ImageMagick khi bạn chuyển đổi ảnh động trong trình chỉnh figures). Điều duy nhất nó ghi ra ngoài thư mục của mình là plugin trạng thái OpenCode ở mục bên dưới (chỉ khi máy có OpenCode, một lần, không ghi đè). Nó chỉ kết nối tới GitHub: phần kiểm tra cập nhật đọc thông tin phát hành công khai, còn khi bạn bấm **Update now** thì nó tải các file của repo này (xem "Cập nhật"). Nó không gửi gì về bạn. Hãy đọc code trước khi cài.
+(`mkdir`, `cp`, `open`, `git` để xem mỗi bàn đã sửa gì và tạo worktree khi bạn thuê staff, và Chrome/ImageMagick khi bạn chuyển đổi ảnh động trong trình chỉnh figures). Điều duy nhất nó ghi ra ngoài thư mục của mình là plugin trạng thái OpenCode ở mục bên dưới (chỉ khi máy có OpenCode, một lần, không ghi đè). Nó kết nối tới GitHub để cập nhật: phần kiểm tra cập nhật đọc thông tin phát hành công khai, còn khi bạn bấm **Update now** thì nó tải các file của repo này (xem "Cập nhật"). Ngoài ra chỉ có các ping ẩn danh mỗi ngày đã mô tả ở trên. Hãy đọc code trước khi cài.
 
 ## Cập nhật
 
@@ -129,6 +130,12 @@ Herdr không biết context của agent đầy bao nhiêu, nên mỗi agent có 
 > Set my Claude Code status line (`statusLine` in `~/.claude/settings.json`) to `sh ~/.config/herdr-app/mods/company-agents/claude-statusline.sh`, keeping the rest of my settings. If I already have a status line, tell me first.
 
 - **Antigravity (`agy`):** không cần cài gì. Pixel HQ đọc file transcript cuộc trò chuyện trong `~/.gemini/antigravity-cli/brain/` (tìm hội thoại gần nhất của workspace trong `history.jsonl`) và tính số token (`input_tokens + cache_read_tokens`) so với cửa sổ context 1M token mỗi vài giây — đó là HP. SP đọc phần quota còn lại của gói từ đúng usage API mà `agy` CLI dùng (token ở `~/.gemini/antigravity-cli/antigravity-oauth-token`, tự refresh; `AGY_HOME` được tôn trọng với cài đặt lạ) và hiện ra bucket model eo hẹp nhất ([`agy-quota.py`](mods/company-agents/agy-quota.py)). macOS, Linux và Windows (SP cần `python3` hoặc `python`; script không mang credential riêng — nó đọc public OAuth pair từ chính binary `agy` đã cài và cache lại trong `~/.cache/pixel-hq/`).
+
+## Phiên đã lưu trên macOS
+
+Khi có Python 3, mục **All sessions** ở thanh bên hiển thị các phiên Claude Code, Codex, Gemini CLI, Pi (kể cả Oh My Pi) và OpenCode đã lưu của dự án cục bộ đang mở và các Git worktree của dự án. Dùng các nút lọc theo công cụ hoặc ô **Find a session** để tìm phiên cần mở.
+
+Các phiên con đã liên kết trong Claude Desktop nằm ngay dưới phiên cha. Dùng mũi tên bên cạnh phiên cha để mở hoặc thu gọn danh sách. Bấm vào một phiên để chuyển đến tab Herdr đang mở hoặc tiếp tục hội thoại trong thư mục làm việc ban đầu.
 
 ## Làm việc nhóm không giẫm chân nhau
 

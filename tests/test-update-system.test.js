@@ -5,6 +5,11 @@ const path = require("node:path");
 const versionFile = "mods/company-agents/version.json";
 const modFile = "mods/company-agents/updater.js";
 const mainFile = "mods/company-agents/main.js";
+const linkedFiles = [
+  "mods/company-agents/session-history.py",
+  "mods/company-agents/linked-sessions.js",
+];
+const musicFiles = ["mods/company-music/main.js", "mods/company-music/player.py", "mods/company-status/main.js"];
 const commitRef = "a".repeat(40);
 const releases = [
   { tag_name: "v1.8.6", body: "Update the preview." },
@@ -23,14 +28,31 @@ async function updateHarness(source, options = {}, state = new Map(), files = ne
   const notifications = [];
   const writes = [];
   const deadlines = [];
-  const response = (body) => ({
+  const bodyFailures = {
+    text: new Map(options.textFailures ?? []),
+    json: new Map(options.jsonFailures ?? []),
+  };
+  const failBody = (kind, url) => {
+    const failures = bodyFailures[kind];
+    const needle = [...failures.keys()].find((suffix) => url?.endsWith(suffix));
+    if (!needle || !failures.get(needle)) return false;
+    failures.set(needle, failures.get(needle) - 1);
+    return true;
+  };
+  const response = (body, url) => ({
     ok: true,
     status: 200,
-    text: async () => typeof body === "string" ? body : JSON.stringify(body),
-    json: async () => body,
+    text: async () => {
+      if (failBody("text", url)) throw new Error("Connection dropped");
+      return typeof body === "string" ? body : JSON.stringify(body);
+    },
+    json: async () => {
+      if (failBody("json", url)) throw new Error("Connection dropped");
+      return body;
+    },
   });
   const host = {
-    appHome: () => "/app",
+    appHome: () => options.appHome ?? "/app",
     readTextFile: async (target) => {
       if (!files.has(target)) throw new Error("Missing file");
       return files.get(target);
@@ -46,15 +68,21 @@ async function updateHarness(source, options = {}, state = new Map(), files = ne
     notify: (notification) => notifications.push(notification),
     fetch: async (url) => {
       requests.push(url);
-      if (url.includes("/releases?")) return response(options.releases ?? releases);
-      if (url.endsWith("/commits/refs/tags/v1.8.7") && !options.missingTag) return response({ sha: commitRef });
+      if (options.beforeFetch) await options.beforeFetch(url);
+      if (url.includes("/releases?")) return response(options.releases ?? releases, url);
+      if (url.endsWith("/commits/refs/tags/v1.8.7") && !options.missingTag) return response({ sha: commitRef }, url);
       if (url.includes(`/git/trees/${commitRef}?`) && !options.fallback) return response({
         sha: "tree-ref",
-        tree: [versionFile, modFile, mainFile].map(path => ({ type: "blob", path })),
-      });
+        tree: [versionFile, modFile, mainFile, ...(options.music ? musicFiles : [])].map(path => ({ type: "blob", path })),
+      }, url);
       if (options.hang && url.includes("raw.githubusercontent.com")) return new Promise(() => {});
-      if (!options.missingFile && url.endsWith(`/${commitRef}/${mainFile}`)) return response("updated main");
-      if (url.endsWith(`/${commitRef}/${modFile}`)) return response("updated updater");
+      if (!options.missingFile && url.endsWith(`/${commitRef}/${mainFile}`)) return response(options.mainImportsHelpers ? 'import { x } from "./helpers.js";' : "updated main", url);
+      if (url.endsWith(`/${commitRef}/${modFile}`)) return response("updated updater", url);
+      if (options.linked && linkedFiles.some(file => url.endsWith(`/${commitRef}/${file}`))) return response("linked sessions", url);
+      if (options.music && musicFiles.some(file => url.endsWith(`/${commitRef}/${file}`))) {
+        if (options.missingPlayer && url.endsWith(`/${commitRef}/${musicFiles[1]}`)) return { ok: false, status: 404 };
+        return response("music file", url);
+      }
       return { ok: false, status: 404 };
     },
   };
@@ -63,13 +91,160 @@ async function updateHarness(source, options = {}, state = new Map(), files = ne
   const mod = await import(`data:text/javascript;base64,${Buffer.from(source.replace(/^import .*?;$/m,
     `const { appHome, readTextFile, writeTextFile, shared, setShared, notify, fetch } = globalThis.${key};`)).toString("base64")}`);
   delete globalThis[key];
-  const cx = { timer: { after: (_ms, callback) => {
-    deadlines.push(callback);
+  const timers = [];
+  const cx = { timer: { after: (ms, callback) => {
+    if (ms >= 60000) deadlines.push(callback);
+    else {
+      timers.push(ms);
+      callback();
+    }
     return { cancel() {} };
   } } };
-  return { mod, cx, state, files, requests, notifications, writes, deadlines };
+  return { mod, cx, state, files, requests, notifications, writes, deadlines, timers };
 }
 updateHarness.nextId = 0;
+
+async function testNetworkRetry(source) {
+  const delays = [];
+  const realSetTimeout = globalThis.setTimeout;
+  try {
+    globalThis.setTimeout = (callback, ms) => { delays.push(ms); callback(); };
+    const releaseRequest = "/releases?per_page=100&page=1";
+    const tagRequest = "/commits/refs/tags/v1.8.7";
+    const treeRequest = `/git/trees/${commitRef}?recursive=1`;
+    const fileRequest = `/${commitRef}/${mainFile}`;
+    const networkError = new Error("Connection reset");
+    const failures = new Map([[releaseRequest, 1], [tagRequest, 1], [treeRequest, 1], [fileRequest, 4]]);
+    const recovery = await updateHarness(source, { beforeFetch: (url) => {
+      const request = [...failures.keys()].find((suffix) => url.endsWith(suffix));
+      const remaining = failures.get(request);
+      if (!remaining) return;
+      failures.set(request, remaining - 1);
+      throw networkError;
+    } });
+    await recovery.mod.executePixelHqUpdate(recovery.cx);
+    assert.equal(recovery.state.get("pixel-hq.updated")?.version, latestNotes.version);
+    assert.deepEqual(recovery.writes, [`/app/${modFile}`, `/app/${mainFile}`]);
+    for (const request of [releaseRequest, tagRequest, treeRequest]) {
+      assert.equal(recovery.requests.filter((url) => url.endsWith(request)).length, 2);
+    }
+    assert.equal(recovery.requests.filter((url) => url.endsWith(fileRequest)).length, 5);
+    assert.equal(recovery.requests.filter((url) => url.endsWith(`/${commitRef}/${modFile}`)).length, 1);
+    assert.deepEqual(delays, []);
+
+    const persistent = await updateHarness(source, { beforeFetch: (url) => {
+      if (url.endsWith(fileRequest)) throw networkError;
+    } });
+    await persistent.mod.executePixelHqUpdate(persistent.cx);
+    assert.equal(persistent.requests.filter((url) => url.endsWith(fileRequest)).length, 5);
+    assert.deepEqual(persistent.writes, []);
+    assert.equal(persistent.state.get("pixel-hq.updating"), null);
+    assert.equal(persistent.notifications.at(-1).body, networkError.message);
+    assert.deepEqual(persistent.timers, [250, 500, 1000, 2000]);
+    assert.deepEqual(delays, []);
+
+    const noCxFallback = await updateHarness(source, { beforeFetch: (url) => {
+      if (url.endsWith(fileRequest)) throw networkError;
+    } });
+    await noCxFallback.mod.executePixelHqUpdate();
+    assert.equal(noCxFallback.requests.filter((url) => url.endsWith(fileRequest)).length, 5);
+    assert.deepEqual(delays, [250, 500, 1000, 2000]);
+
+    globalThis.setTimeout = () => {
+      throw new Error("`setTimeout` is not available in the shell: use cx.timer.after...");
+    };
+    const shellFailures = new Map([[releaseRequest, 1], [fileRequest, 2]]);
+    const shellRecovery = await updateHarness(source, { beforeFetch: (url) => {
+      const request = [...shellFailures.keys()].find((suffix) => url.endsWith(suffix));
+      const remaining = shellFailures.get(request);
+      if (!remaining) return;
+      shellFailures.set(request, remaining - 1);
+      throw networkError;
+    } });
+    await shellRecovery.mod.executePixelHqUpdate(shellRecovery.cx);
+    assert.equal(shellRecovery.state.get("pixel-hq.updated")?.version, latestNotes.version);
+    assert.deepEqual(shellRecovery.timers, [250, 250, 500]);
+
+    let releaseFailures = 1;
+    const shellCheck = await updateHarness(source, { beforeFetch: (url) => {
+      if (url.includes("/releases?") && releaseFailures-- > 0) throw networkError;
+    } });
+    assert.equal((await shellCheck.mod.checkPixelHqUpdate(true, true, shellCheck.cx))?.version, latestNotes.version);
+    assert.deepEqual(shellCheck.timers, [250]);
+
+    let noCxReleaseFailures = 1;
+    const noCxCheck = await updateHarness(source, { beforeFetch: (url) => {
+      if (url.includes("/releases?") && noCxReleaseFailures-- > 0) throw networkError;
+    } });
+    assert.equal((await noCxCheck.mod.checkPixelHqUpdate(true, true))?.version, latestNotes.version);
+
+    let noCxFileFailures = 1;
+    const noCxUpdate = await updateHarness(source, { beforeFetch: (url) => {
+      if (url.endsWith(fileRequest) && noCxFileFailures-- > 0) throw networkError;
+    } });
+    await noCxUpdate.mod.executePixelHqUpdate();
+    assert.equal(noCxUpdate.state.get("pixel-hq.updated")?.version, latestNotes.version);
+
+    globalThis.setTimeout = (callback, ms) => { delays.push(ms); callback(); };
+
+    const missing = await updateHarness(source, { missingFile: true });
+    await missing.mod.executePixelHqUpdate(missing.cx);
+    assert.equal(missing.requests.filter((url) => url.endsWith(fileRequest)).length, 1);
+    assert.deepEqual(missing.writes, []);
+    assert.match(missing.notifications.at(-1).body, /HTTP 404/);
+
+    const bodyDrop = await updateHarness(source, {
+      jsonFailures: new Map([[releaseRequest, 1], [tagRequest, 1]]),
+      textFailures: new Map([[fileRequest, 1]]),
+    });
+    await bodyDrop.mod.executePixelHqUpdate(bodyDrop.cx);
+    assert.equal(bodyDrop.state.get("pixel-hq.updated")?.version, latestNotes.version);
+    assert.deepEqual(bodyDrop.writes, [`/app/${modFile}`, `/app/${mainFile}`]);
+    assert.equal(bodyDrop.requests.filter((url) => url.endsWith(releaseRequest)).length, 2);
+    assert.equal(bodyDrop.requests.filter((url) => url.endsWith(tagRequest)).length, 2);
+    assert.equal(bodyDrop.requests.filter((url) => url.endsWith(fileRequest)).length, 2);
+
+    let rejectDownload;
+    const download = new Promise((_, reject) => { rejectDownload = reject; });
+    const expired = await updateHarness(source, { beforeFetch: (url) => url.endsWith(fileRequest) ? download : undefined });
+    const updating = expired.mod.executePixelHqUpdate(expired.cx);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(expired.requests.filter((url) => url.endsWith(fileRequest)).length, 1);
+    expired.deadlines[0]();
+    await updating;
+    rejectDownload(networkError);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(expired.requests.filter((url) => url.endsWith(fileRequest)).length, 1);
+    assert.deepEqual(expired.writes, []);
+    assert.match(expired.notifications.at(-1).body, /timed out/);
+
+    const dismissed = await updateHarness(source, {}, new Map([["pixel-hq.dismissed-version", latestNotes.version]]));
+    assert.equal((await dismissed.mod.checkPixelHqUpdate(true))?.version, latestNotes.version);
+    assert.ok(!dismissed.notifications.some((notification) => notification.title?.includes("Pixel HQ update")));
+    assert.equal((await dismissed.mod.checkPixelHqUpdate(true, true))?.version, latestNotes.version);
+    assert.ok(dismissed.notifications.some((notification) => notification.title?.includes("Urgent Pixel HQ update")));
+    assert.equal(dismissed.state.get("pixel-hq.checking-update"), null);
+
+    const current = await updateHarness(source, {}, new Map([["pixel-hq.updated", { version: latestNotes.version, tag: "v1.8.7" }]]));
+    assert.equal(await current.mod.checkPixelHqUpdate(true, true), null);
+    assert.equal(current.notifications.at(-1).title, "Pixel HQ is up to date");
+    assert.match(current.notifications.at(-1).body, /v1\.8\.7/);
+    assert.equal(current.state.get("pixel-hq.checking-update"), null);
+
+    const failed = await updateHarness(source, { beforeFetch: (url) => { if (url.includes("/releases?")) throw networkError; } });
+    assert.equal(await failed.mod.checkPixelHqUpdate(true, true), null);
+    assert.equal(failed.notifications.at(-1).title, "Update check failed");
+    assert.equal(failed.notifications.at(-1).body, networkError.message);
+    assert.equal(failed.state.get("pixel-hq.checking-update"), null);
+
+    const busy = await updateHarness(source, {}, new Map([["pixel-hq.checking-update", Date.now()]]));
+    assert.equal(await busy.mod.checkPixelHqUpdate(true, true), null);
+    assert.equal(busy.requests.length, 0);
+    assert.deepEqual(busy.notifications, []);
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+  }
+}
 
 async function testUpdateBehavior(source) {
   const success = await updateHarness(source);
@@ -85,6 +260,23 @@ async function testUpdateBehavior(source) {
   assert.equal(success.state.get("pixel-hq.updated").version, latestNotes.version);
   assert.equal(success.state.get("pixel-hq.updated").previousVersion, "1.8.6");
   assert.equal(success.notifications.at(-1).action.name, "company-agents.changelog");
+
+  const windowsHome = String.raw`\\?\C:\Users\Music Box\herdr`;
+  const windows = await updateHarness(source, { appHome: `${windowsHome}\\`, music: true });
+  await windows.mod.executePixelHqUpdate(windows.cx);
+  assert.deepEqual(windows.writes.slice(0, 3), [musicFiles[1], musicFiles[0], musicFiles[2]]
+    .map((file) => `${windowsHome}\\${file.replaceAll("/", "\\")}`));
+  assert.equal(windows.state.get("pixel-hq.updated").version, latestNotes.version);
+
+  const incomplete = await updateHarness(source, { music: true, fallback: true, missingPlayer: true });
+  await incomplete.mod.executePixelHqUpdate(incomplete.cx);
+  assert.deepEqual(incomplete.writes, []);
+  assert.match(incomplete.notifications.at(-1).body, /missing MusicBox’s player\.py/);
+
+  const missingImport = await updateHarness(source, { fallback: true, mainImportsHelpers: true });
+  await missingImport.mod.executePixelHqUpdate(missingImport.cx);
+  assert.deepEqual(missingImport.writes, []);
+  assert.match(missingImport.notifications.at(-1).body, /incomplete.*Missing: mods\/company-agents\/helpers\.js/);
 
   const installed = { version: "1.8.5", notes: "Reset the office immediately." };
   const upgrade = await updateHarness(source, {}, new Map(), new Map([[`/app/${versionFile}`, JSON.stringify(installed)]]));
@@ -114,9 +306,13 @@ async function testUpdateBehavior(source) {
   assert.equal(await untagged.mod.checkPixelHqUpdate(false), null);
   assert.ok(untagged.requests.every(url => url.includes("/releases?")));
 
-  const fallback = await updateHarness(source, { fallback: true });
+  const fallback = await updateHarness(source, { fallback: true, linked: true });
   await fallback.mod.executePixelHqUpdate(fallback.cx);
   assert.equal(fallback.state.get("pixel-hq.updated").version, latestNotes.version);
+  for (const file of linkedFiles) {
+    assert.equal(fallback.files.get(`/app/${file}`), "linked sessions");
+    assert.ok(fallback.writes.indexOf(`/app/${file}`) < fallback.writes.indexOf(`/app/${mainFile}`));
+  }
 
   for (const options of [{ missingTag: true }, { missingFile: true }, { writeError: true }]) {
     const failure = await updateHarness(source, options);
@@ -227,6 +423,47 @@ async function runTests() {
   assert.ok(agentsUpdaterSrc.includes("Pixel HQ updated!"), "updater must notify updated on completion");
   console.log("PASS: company-agents/updater.js exports background check & execute without modal or progress window");
 
+  const listedMatch = agentsUpdaterSrc.match(/const PIXEL_HQ_FILES = \[([\s\S]*?)\n\]/);
+  assert.ok(listedMatch, "PIXEL_HQ_FILES must be present");
+  const listedFiles = new Set([...listedMatch[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]));
+  const shippedFiles = [];
+  const walkShipped = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name !== "__pycache__") walkShipped(full);
+      } else {
+        const rel = path.relative(path.join(__dirname, ".."), full).split(path.sep).join("/");
+        if (rel.endsWith(".png") || rel.endsWith("README.md") || rel.endsWith(".pyc") || rel === versionFile) continue;
+        shippedFiles.push(rel);
+      }
+    }
+  };
+  for (const top of ["layouts", "mods", "themes"]) walkShipped(path.join(__dirname, "..", top));
+  assert.deepEqual(shippedFiles.sort(), [...listedFiles].sort(), "PIXEL_HQ_FILES must list every shipped file (fallback updates rely on it)");
+  console.log("PASS: PIXEL_HQ_FILES lists every shipped file");
+
+  for (const mod of ["company-agents", "company-music", "company-status"]) {
+    const dir = path.resolve(__dirname, `../mods/${mod}`);
+    const files = fs.readdirSync(dir).filter((name) => name.endsWith(".js"));
+    const exportsByFile = new Map(files.map((name) => {
+      const src = fs.readFileSync(path.join(dir, name), "utf8");
+      return [name, new Set([...src.matchAll(/^export (?:async function|function|const|let|class) (\w+)/gm)].map(([, exportName]) => exportName))];
+    }));
+    for (const name of files) {
+      const src = fs.readFileSync(path.join(dir, name), "utf8");
+      for (const [, importList, target] of src.matchAll(/import \{([^}]*)\} from "\.\/([\w-]+\.js)";/gs)) {
+        const exported = exportsByFile.get(target);
+        assert.ok(exported, `${mod}/${name} imports missing sibling file ${target}`);
+        for (const part of importList.split(",")) {
+          const imported = part.trim().split(" as ").pop().trim();
+          if (imported) assert.ok(exported.has(imported), `${mod}/${name} imports ${imported} from ${target} but ${target} does not export it`);
+        }
+      }
+    }
+  }
+  console.log("PASS: sibling imports in company-agents, company-music, and company-status resolve to real exports");
+
   // 3. Verify isUrgentUpdate classification
   function testIsUrgent(type) {
     const t = String(type ?? "").toLowerCase().trim();
@@ -246,24 +483,30 @@ async function runTests() {
 
   // 4. Verify company-status status bar pill triggers company-agents.update and shows transition
   assert.ok(statusSrc.includes('id("update-status-pill")'), "company-status must include update-status-pill");
-  assert.ok(statusSrc.includes("✨ New update: ${verText}"), "company-status must show '✨ New update: ${verText}' for normal type");
-  assert.ok(statusSrc.includes("⚠️ Urgent update: ${verText}"), "company-status must show '⚠️ Urgent update: ${verText}' for urgent type");
+  assert.ok(statusSrc.includes("New update: ${verText}"), "company-status must show 'New update: ${verText}' for normal type");
+  assert.ok(statusSrc.includes("Urgent update: ${verText}"), "company-status must show 'Urgent update: ${verText}' for urgent type");
   assert.ok(statusSrc.includes('run("company-agents.update")'), "update-status-pill must trigger company-agents.update on click");
+  assert.ok(statusSrc.includes('id("btn-check-update")'), "company-status must show a manual update check button");
+  assert.ok(statusSrc.includes('run("company-agents.checkUpdate")'), "company-status check button must trigger the manual update check");
   assert.ok(statusSrc.includes('props: { changelog: true, update: true }'), "update-status-pill must fall back to the update dialog when company-agents is hidden");
   console.log("PASS: company-status displays update pill and invokes company-agents.update");
 
   // 5. Verify company-agents integration and direct update execution
   assert.ok(agentsSrc.includes('if (c === "update") this.runUpdate(cx)'), "company-agents must listen to nextCommand for update");
   assert.ok(agentsSrc.includes("executePixelHqUpdate"), "company-agents must import and execute update directly");
-  assert.ok(agentsSrc.includes("checkPixelHqUpdate(true)"), "company-agents must check for updates on startup");
+  assert.ok(agentsSrc.includes("checkPixelHqUpdate(true, false, cx)"), "company-agents must check for updates on startup");
+  assert.ok(agentsSrc.includes('if (c === "checkUpdate") this.checkForUpdate(cx)'), "company-agents must listen to nextCommand for manual update checks");
+  assert.ok(agentsSrc.includes("checkPixelHqUpdate(true, true, cx)"), "company-agents must run the manual update check on demand");
   assert.ok(!agentsSrc.includes('Pixel HQ ${this.update.version} is out'), "company-agents office floor must not render intrusive banner");
   console.log("PASS: company-agents executes update directly without modal");
 
   assert.ok(statusSrc.includes('props: { changelog: true } })'), "changelog button must open the dialog itself (company-agents can be hidden)");
   assert.ok(agentsSrc.includes('if (props()?.changelog) return this.changelog(t)'));
-  assert.match(agentsSrc, /openChangelog\(\) \{\s+openOverlay\(\{ mod: "company-agents", kind: "dialog", frame: "none", width: 0\.62, height: 0\.84, props: \{ changelog: true \}/);
+  assert.match(agentsSrc, /openChangelog\(\) \{\s+openOverlay\(\{ mod: "company-agents", kind: "dialog", frame: "none", width: 680, height: 480, props: \{ changelog: true \}/);
   await testUpdateBehavior(agentsUpdaterSrc);
   console.log("PASS: commit-pinned downloads, fallback, timeout, failures, reload recovery, and changelog");
+  await testNetworkRetry(agentsUpdaterSrc);
+  console.log("PASS: network retry recovers transient failures and dropped bodies with backoff, stops on HTTP errors/exhaustion/timeout, and manual checks report their result");
 }
 
 runTests().catch((err) => {

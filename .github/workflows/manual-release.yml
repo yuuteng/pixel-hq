@@ -37,9 +37,9 @@ on:
         default: false
         type: boolean
       draft:
-        description: "Create as draft to review & edit notes before publishing (uncheck to publish immediately)"
+        description: "Save as a draft for manual review. Leave unchecked to publish after generating the changelog."
         required: true
-        default: true
+        default: false
         type: boolean
 
 permissions:
@@ -62,7 +62,7 @@ jobs:
           fetch-depth: 0
       - name: Fetch all tags and main
         run: git fetch origin main --tags
-      - name: Create release
+      - name: Generate changelog and create release
         env:
           GH_TOKEN: ${{ github.token }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

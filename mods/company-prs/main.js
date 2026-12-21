@@ -263,7 +263,7 @@ export default class Prs extends View {
     const head = h_flex().h(32).flex_none().px(12).items_center().gap(6).text_size(11.5).text_color(t.dim)
       .child(div().flex_none().font_semibold().text_color(t.muted).child("PRs"))
       .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(session ?? ""))
-      .when(this.loading, (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().spin(900)))
+      .when(this.loading, (el) => el.child(svg("mods/company-worktree/spinner.svg").size(11).flex_none().spin(900)))
       .when(Boolean(session), (el) => el.child(this.copyButton(t, prs)))
       .when(!this.loading && Boolean(session), (el) => el.child(div().id("prs-refresh").flex_none().px(5).rounded(4).cursor_pointer()
         .text_size(13).hover((h) => h.bg(t.hover).text_color(t.foreground)).tooltip("Refresh PR status and CI from Stash")
@@ -306,7 +306,7 @@ export default class Prs extends View {
     const docRow = (d) => h_flex().id(`doc-${d.path}`).h(26).flex_none().px(8).gap(8).items_center().rounded(7)
       .cursor_pointer().hover((el) => el.bg(t.hover)).tooltip(`${d.folder}/${d.name}`)
       .on_click(() => open(d.path))
-      .child(svg("mods/files/file.svg").size(12).flex_none().text_color(t.dim))
+      .child(svg("mods/company-files/file.svg").size(12).flex_none().text_color(t.dim))
       .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(d.name))
       .child(div().flex_none().max_w(110).truncate().text_size(10.5).text_color(t.dim).child(d.folder.split("/").pop()));
     const docs = session && this.docs.length ? [

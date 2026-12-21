@@ -1,10 +1,11 @@
-// pixel-hq-opencode-hp v3
+// pixel-hq-opencode-hp v4
 // OpenCode TUI plugin for Pixel HQ:
 // 1. Keeps this terminal labelled with how full the context window is (agent.context, 0-100)
 //    and which model fills it (agent.model) for the active session, so the office draws the desk's HP bar.
 // 2. Intercepts OpenCode 2.x program status (OSC 7501): forces the terminal's root status to follow the
 //    CURRENTLY ACTIVE tab instead of marking the whole terminal as working whenever any background tab is busy.
 //    Child records (per-session status with status.id) still pass through to Herdr terminal records.
+// 3. Reports the displayed session and TUI process together so All sessions can focus its terminal.
 import { execFile } from "node:child_process";
 
 const ID = "pixel-hq-hp";
@@ -13,6 +14,19 @@ const sum = (t) => (t?.input ?? 0) + (t?.output ?? 0) + (t?.reasoning ?? 0) + (t
 const clean = (s) => String(s ?? "").replace(/[^A-Za-z0-9._-]/g, "");
 const clamp100 = (n) => Math.max(0, Math.min(100, Math.round(n)));
 const label = (t, pct, model) => execFile("hc", ["label", t, `agent.context=${pct}`, `agent.model=${model}`], () => {});
+
+let wantedSession, sentSession, sendingSession = false;
+const labelSession = (id) => {
+  wantedSession = typeof id === "string" && /^ses_[a-zA-Z0-9]+$/.test(id) ? id : "none";
+  if (sendingSession || wantedSession === sentSession) return;
+  const current = wantedSession;
+  sendingSession = true;
+  execFile("hc", ["label", terminal, `opencode.session=${process.pid}:${current}`], { timeout: 2000 }, (error) => {
+    sendingSession = false;
+    sentSession = error ? undefined : current;
+    if (wantedSession !== current) labelSession(wantedSession);
+  });
+};
 
 const lastAssistantWithUsage = (messages, boundary) => {
   const boundaryIndex = boundary ? messages.findIndex((m) => m && m.id === boundary) : -1;
@@ -125,7 +139,14 @@ const setup = async (ctx) => {
 
   let origSetProgramStatus;
   let lastRootSig = "";
+  const reportActive = () => {
+    if (gen !== generation) return;
+    const route = ctx.ui?.router?.current?.();
+    if (route) labelSession(route.type === "session" ? route.sessionID : null);
+    else if (ctx.ui?.tabs?.list) labelSession(ctx.ui.tabs.list().find((tab) => tab.active)?.sessionID);
+  };
   const emitRoot = () => {
+    reportActive();
     if (!origSetProgramStatus) return;
     const current = getActiveTabStatus(ctx);
     const sig = `${current.state}:${current.kind || ""}:${current.title || ""}:${current.message || ""}`;
@@ -142,6 +163,7 @@ const setup = async (ctx) => {
         return origSetProgramStatus(status);
       }
       // Root record (no status.id) -> force to follow active tab
+      reportActive();
       const current = getActiveTabStatus(ctx);
       lastRootSig = `${current.state}:${current.kind || ""}:${current.title || ""}:${current.message || ""}`;
       return origSetProgramStatus(current);
@@ -177,6 +199,10 @@ const setup = async (ctx) => {
   emitRoot();
 
   return () => {
+    if (gen === generation) {
+      generation++;
+      labelSession(null);
+    }
     clearInterval(localTimer);
     if (timer === localTimer) timer = undefined;
     for (const u of unlistens) {
@@ -208,6 +234,18 @@ const loadLimits = async (client) => {
 
 export const PixelHqHp = async (api) => {
   if (!terminal || !api?.event?.on) return;
+  if (api.route && api.lifecycle?.onDispose) {
+    const reportActive = () => {
+      const route = api.route.current;
+      labelSession(route?.name === "session" ? route.params?.sessionID : null);
+    };
+    reportActive();
+    const timer = setInterval(reportActive, 1500);
+    api.lifecycle.onDispose(() => {
+      clearInterval(timer);
+      labelSession(null);
+    });
+  }
   if (api?.client) void loadLimits(api.client);
   if (api?.state?.provider && !limits) {
     try {

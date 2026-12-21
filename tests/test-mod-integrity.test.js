@@ -117,6 +117,7 @@ const BANNED_GPUI_METHODS = {
 };
 
 const TRANSPARENT_BACKGROUND = /(?:\.bg|\bpix)\s*\(\s*(?:(?:[^(),;{}]|\([^()]*\))*?[?:]\s*)?(["'`])transparent\1\s*(?=[:,)])/g;
+const TRANSLUCENT_BOX_FILL = /\bbox\s*\([^()\n]*#[0-9a-fA-F]{8}\b/g;
 
 for (const file of jsFiles) {
   const rel = path.relative(REPO_ROOT, file);
@@ -137,6 +138,11 @@ for (const file of jsFiles) {
     const literalIndex = match.index + match[0].lastIndexOf(match[1] + "transparent");
     const lineNum = content.slice(0, literalIndex).split("\n").length;
     logError(rel, lineNum, 'GPUI does not support "transparent" as a background color. Use "#00000000" instead.');
+  }
+
+  for (const match of content.matchAll(TRANSLUCENT_BOX_FILL)) {
+    const lineNum = content.slice(0, match.index).split("\n").length;
+    logError(rel, lineNum, "box() draws frame behind fill; use an opaque 6-digit hex fill instead of a translucent 8-digit hex.");
   }
 }
 logPass(`Scanned ${jsFiles.length} JS files for GPUI element method names and unsupported background colors`);

@@ -27,42 +27,30 @@ const BADGE = "#F4E9DC";
 const BADGE_TOP = "#8C4A33";
 
 // One species per agent program: Claude is the orange crab, Codex a blue terminal robot, OpenCode a penguin, Antigravity the rainbow arch,
-// Hermes the herald in a gold winged helmet, the rest sheep.
+// Hermes the herald in a gold winged helmet, Oh My Pi (omp) a sheep in its logo's purple, pink and cyan, the rest sheep.
 const SPECIES = {
   herald: { body: "#2F3346", shade: "#22263A", eye: "#F5F1E6", badge: "#E8B04A", wings: true },
   crab: { body: "#D97757", shade: "#B5593B", eye: "#2A1A14", badge: "#F4E9DC" },
   bot: { body: "#5B6CF0", shade: "#4553C9", eye: "#DDE4FF", badge: "#F4E9DC", bot: true, screen: "#1B2140", glyph: "#DDE4FF", legs: [88, 152], legW: 30 },
   penguin: { body: "#35425E", shade: "#2E3A52", eye: "#1B2130", badge: "#F2A33A", round: true },
   arch: { body: "#3186FF", shade: "#E8743B", eye: "#14131f", badge: "#F4E9DC", arch: true, legs: [70, 126], legW: 54 },
+  pi: { body: "#9B4DFF", shade: "#ED4ABF", eye: "#5AD8E6", badge: "#5AD8E6", face: "#0F0A14" },
   sheep: { body: "#F1E7D3", shade: "#4A3B33", eye: "#FFFFFF", badge: "#E8744F", face: "#4A3B33" },
 };
 
 const AGENTS = [
   { match: (k) => k.includes("hermes"), species: "herald", role: "Chief of Staff" },
-  { match: (k) => k.includes("claude"), species: "crab", role: "Developer" },
+  { match: (k) => k.includes("claude"), species: "crab", role: "Staff Engineer" },
   { match: (k) => k.includes("codex"), species: "bot", role: "Code Reviewer" },
   { match: (k) => k.includes("opencode"), species: "penguin", role: "Platform Engineer" },
   { match: (k) => k.includes("antigravity") || k === "agy", species: "arch", role: "Systems Architect" },
+  { match: (k) => k === "omp" || k.includes("oh my pi"), species: "pi", role: "Pi Engineer" },
 ];
-// Job by tab name, for agents only: the first role whose word is in the name wins.
-const ROLES = [
-  { words: ["alert", "oncall", "incident"], species: "herald", role: "On-call Engineer" },
-  { words: ["qa", "test"], species: "penguin", role: "QA Engineer" },
-  { words: ["review", "cr"], species: "bot", role: "Code Reviewer" },
-  { words: ["plan", "arch"], species: "arch", role: "Architect" },
-  { words: ["pm", "product"], species: "sheep", role: "Product Manager" },
-  { words: ["doc", "note", "report"], species: "herald", role: "Chief of Staff" },
-  { words: ["dev"], species: "crab", role: "Developer" },
-];
-export function agentOf(key, tabName) {
+export function agentOf(key) {
   const k = String(key ?? "").toLowerCase();
-  const base = AGENTS.find((a) => a.match(k)) ?? null;
-  if (!base) return null;
-  const toks = String(tabName ?? "").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
-  const hit = (w) => toks.some((t) => t === w || t === w + "s" || (w.length >= 4 && t.startsWith(w)));
-  return ROLES.find((r) => r.words.some(hit)) || base;
+  return AGENTS.find((a) => a.match(k)) ?? null;
 }
-export const speciesOf = (key, tabName) => agentOf(key, tabName)?.species ?? "sheep";
+export const speciesOf = (key) => agentOf(key)?.species ?? "sheep";
 
 // Antigravity's arch: a smooth bell, warm at the crown (red and orange), cooling through yellow and green to blue feet.
 // Built once from thin rows (10 units tall), each blended left to right, so it reads as a soft gradient.

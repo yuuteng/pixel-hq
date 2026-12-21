@@ -3,8 +3,12 @@ import { appHome, readTextFile, writeTextFile, shared, setShared, notify } from 
 const REPO_API = "https://api.github.com/repos/yuuteng/pixel-hq";
 const REPO_RAW = "https://raw.githubusercontent.com/yuuteng/pixel-hq";
 const LEGACY_VERSION_FILE = "mods/company-agents/version.json";
+const MUSICBOX_ENTRY = "mods/company-music/main.js";
+const MUSICBOX_PLAYER = "mods/company-music/player.py";
 const LAST_LEGACY_VERSION = "1.8.6";
 const UPDATE_TIMEOUT = 120000;
+const FETCH_RETRIES = 4;
+const FETCH_RETRY_BASE_DELAY = 250;
 const PIXEL_HQ_FILES = [
   "layouts/pixel-hq.json",
   "layouts/pixel-hq.svg",
@@ -16,16 +20,22 @@ const PIXEL_HQ_FILES = [
   "mods/company-agents/claude-statusline.sh",
   "mods/company-agents/clock.svg",
   "mods/company-agents/codex-vitals.py",
+  "mods/company-agents/cast.js",
   "mods/company-agents/crew.js",
+  "mods/company-agents/dialogs.js",
   "mods/company-agents/duck-icon.svg",
   "mods/company-agents/duck.js",
   "mods/company-agents/editor.js",
   "mods/company-agents/figures.js",
+  "mods/company-agents/helpers.js",
   "mods/company-agents/hermes-announce.sh",
   "mods/company-agents/hermes-setup.sh",
   "mods/company-agents/hermes-status/__init__.py",
   "mods/company-agents/hermes-status/plugin.yaml",
+  "mods/company-agents/hire.js",
+  "mods/company-agents/integrations.js",
   "mods/company-agents/layers.svg",
+  "mods/company-agents/linked-sessions.js",
   "mods/company-agents/main.js",
   "mods/company-agents/mod.json",
   "mods/company-agents/opencode-hp/server.ts",
@@ -35,6 +45,7 @@ const PIXEL_HQ_FILES = [
   "mods/company-agents/pin.svg",
   "mods/company-agents/pixel-spinner.svg",
   "mods/company-agents/scene.js",
+  "mods/company-agents/session-history.py",
   "mods/company-agents/sparkles.svg",
   "mods/company-agents/updater.js",
   "mods/company-agents/x.svg",
@@ -45,10 +56,44 @@ const PIXEL_HQ_FILES = [
   "mods/company-brand/search.svg",
   "mods/company-brand/settings.svg",
   "mods/company-brand/sidebar.svg",
+  "mods/company-changes/main.js",
+  "mods/company-changes/mod.json",
+  "mods/company-files/chevron-down.svg",
+  "mods/company-files/chevron-left.svg",
+  "mods/company-files/chevron-right.svg",
+  "mods/company-files/file.svg",
+  "mods/company-files/folder.svg",
+  "mods/company-files/main.js",
+  "mods/company-files/mod.json",
   "mods/company-hotkeys/main.js",
   "mods/company-hotkeys/mod.json",
+  "mods/company-machine-add/circle-check.svg",
+  "mods/company-machine-add/main.js",
+  "mods/company-machine-add/mod.json",
+  "mods/company-machine-add/server.svg",
+  "mods/company-machine-add/spinner.svg",
+  "mods/company-menu/git-branch.svg",
+  "mods/company-menu/main.js",
+  "mods/company-menu/mod.json",
+  "mods/company-menu/panel-bottom.svg",
+  "mods/company-menu/panel-right.svg",
+  "mods/company-menu/plus.svg",
+  "mods/company-menu/settings.svg",
+  "mods/company-menu/square-pen.svg",
+  "mods/company-menu/square.svg",
+  "mods/company-menu/terminal.svg",
+  "mods/company-menu/x.svg",
+  "mods/company-music/bolt.svg",
+  "mods/company-music/deps.js",
+  "mods/company-music/dot.svg",
+  "mods/company-music/find-python.ps1",
+  "mods/company-music/guide.js",
+  "mods/company-music/hourglass.svg",
   "mods/company-music/main.js",
   "mods/company-music/mod.json",
+  "mods/company-music/next.svg",
+  "mods/company-music/pause.svg",
+  "mods/company-music/play.svg",
   "mods/company-music/player.py",
   "mods/company-music/mode-order.svg",
   "mods/company-music/mode-loop.svg",
@@ -57,7 +102,20 @@ const PIXEL_HQ_FILES = [
   "mods/company-prs/main.js",
   "mods/company-prs/mod.json",
   "mods/company-prs/sessions.py",
+  "mods/company-prs/tickets.example.json",
   "mods/company-prs/sessionlib.py",
+  "mods/company-music/prev.svg",
+  "mods/company-music/search.js",
+  "mods/company-music/search.svg",
+  "mods/company-music/setup.js",
+  "mods/company-music/stop.svg",
+  "mods/company-music/ui.js",
+  "mods/company-music/warning.svg",
+  "mods/company-new-menu/branch.svg",
+  "mods/company-new-menu/main.js",
+  "mods/company-new-menu/mod.json",
+  "mods/company-new-menu/plus.svg",
+  "mods/company-new-menu/shell.svg",
   "mods/company-pane/close.svg",
   "mods/company-pane/duck.js",
   "mods/company-pane/main.js",
@@ -73,12 +131,22 @@ const PIXEL_HQ_FILES = [
   "mods/company-spaces/monitor.svg",
   "mods/company-spaces/plus.svg",
   "mods/company-spaces/server.svg",
+  "mods/company-status/bolt.svg",
   "mods/company-status/boombox.svg",
   "mods/company-status/branch.svg",
+  "mods/company-status/dot.svg",
+  "mods/company-status/hourglass.svg",
   "mods/company-status/main.js",
   "mods/company-status/mod.json",
   "mods/company-status/monitor.svg",
+  "mods/company-status/next.svg",
+  "mods/company-status/pause.svg",
+  "mods/company-status/play.svg",
+  "mods/company-status/prev.svg",
+  "mods/company-status/search.svg",
   "mods/company-status/server.svg",
+  "mods/company-status/stop.svg",
+  "mods/company-status/warning.svg",
   "mods/company-switcher/main.js",
   "mods/company-switcher/mod.json",
   "mods/company-tabs/main.js",
@@ -89,18 +157,54 @@ const PIXEL_HQ_FILES = [
   "mods/company-tabs/win-restore.svg",
   "mods/company-toast/main.js",
   "mods/company-toast/mod.json",
+  "mods/company-worktree/main.js",
+  "mods/company-worktree/mod.json",
+  "mods/company-worktree/spinner.svg",
   "themes/pixel-hq.json",
-];
+]
 
-async function github(ref) {
-  const res = await fetch(`${REPO_API}/${ref}`, {
-    headers: { "User-Agent": "Pixel-HQ-Updater" },
-  });
-  return res.ok ? res.json() : null;
+function pathFromAppHome(path) {
+  const home = appHome();
+  if (/^[a-z]:[\\/]|^\\\\/i.test(home)) {
+    return `${home.replace(/[\\/]+$/, "")}/${path}`.replace(/\//g, "\\");
+  }
+  return `${home.replace(/\/+$/, "")}/${path}`;
 }
 
-function fetchReleaseFile(commit, path) {
-  return fetch(`${REPO_RAW}/${commit}/${path}`);
+async function retryDelay(ms, cx) {
+  if (typeof cx?.timer?.after === "function") {
+    try {
+      await new Promise((resolve) => cx.timer.after(ms, resolve));
+      return;
+    } catch {}
+  }
+  if (typeof setTimeout !== "function") return;
+  try {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  } catch {}
+}
+
+async function fetchWithRetry(url, init, active, read, cx) {
+  for (let attempt = 0; ; attempt++) {
+    if (active && !active()) throw new Error("The update expired. Try again.");
+    try {
+      const res = await fetch(url, init);
+      return read ? await read(res) : res;
+    } catch (error) {
+      if (attempt >= FETCH_RETRIES) throw error;
+      await retryDelay(FETCH_RETRY_BASE_DELAY * 2 ** attempt, cx);
+    }
+  }
+}
+
+async function github(ref, active, cx) {
+  return fetchWithRetry(`${REPO_API}/${ref}`, {
+    headers: { "User-Agent": "Pixel-HQ-Updater" },
+  }, active, (res) => res.ok ? res.json() : null, cx);
+}
+
+function fetchReleaseFile(commit, path, active, read, cx) {
+  return fetchWithRetry(`${REPO_RAW}/${commit}/${path}`, undefined, active, read, cx);
 }
 
 function parseRelease(release) {
@@ -112,16 +216,16 @@ function parseRelease(release) {
   return { tag, version: tag.slice(1), notes: urgent ? body.slice(marker[0].length).trim() : body, isUrgent: urgent };
 }
 
-async function publishedReleases() {
+async function publishedReleases(active, cx) {
   const releases = [];
   for (let page = 1; ; page++) {
-    const batch = await github(`releases?per_page=100&page=${page}`);
+    const batch = await github(`releases?per_page=100&page=${page}`, active, cx);
     if (!Array.isArray(batch)) throw new Error("Could not read Pixel HQ releases from GitHub.");
     releases.push(...batch.map(parseRelease).filter(Boolean));
     if (batch.length < 100) break;
   }
   if (!releases.length) {
-    const latest = parseRelease(await github("releases/latest"));
+    const latest = parseRelease(await github("releases/latest", active, cx));
     if (latest) releases.push(latest);
   }
   return releases.sort((a, b) => compareVersions(b.version, a.version));
@@ -157,7 +261,7 @@ export async function readInstalledRelease() {
   const installed = shared("pixel-hq.updated");
   if (installed?.tag) return installed;
   try {
-    const legacy = JSON.parse(await readTextFile(`${appHome()}/${LEGACY_VERSION_FILE}`));
+    const legacy = JSON.parse(await readTextFile(pathFromAppHome(LEGACY_VERSION_FILE)));
     if (legacy?.migrationTag) {
       const pending = shared("pixel-hq.new-version");
       const version = pending?.currentVersion && compareVersions(pending.currentVersion, legacy.version) < 0
@@ -179,14 +283,41 @@ export function isUrgentUpdate(type) {
   return t === "critical" || t === "urgent" || t === "important" || t === "hotfix" || t === "1" || t === "major";
 }
 
-export async function checkPixelHqUpdate(notifyUser = true) {
+export async function checkPixelHqUpdate(notifyUser = true, forceNotify = false, cx) {
+  if (!forceNotify) return runPixelHqUpdateCheck(notifyUser, false, cx);
+  const checkingStamp = shared("pixel-hq.checking-update");
+  if (checkingStamp && Date.now() - checkingStamp < 30000) return null;
+  setShared("pixel-hq.checking-update", Date.now());
   try {
-    const releases = await publishedReleases();
-    if (shared("pixel-hq.updating")?.expiresAt > Date.now()) return null;
+    return await runPixelHqUpdateCheck(notifyUser, true, cx);
+  } finally {
+    setShared("pixel-hq.checking-update", null);
+  }
+}
+
+async function runPixelHqUpdateCheck(notifyUser, forceNotify, cx) {
+  const announce = notifyUser || forceNotify;
+  try {
+    const releases = await publishedReleases(undefined, cx);
+    if (shared("pixel-hq.updating")?.expiresAt > Date.now()) {
+      if (forceNotify) notify({
+        title: "Update already in progress",
+        body: "Pixel HQ is already updating.",
+        level: "info",
+        timeout: 8000,
+      });
+      return null;
+    }
     const mine = await readInstalledRelease();
     const latest = releases[0];
     if (!latest || compareVersions(latest.version, LAST_LEGACY_VERSION) <= 0 || compareVersions(latest.version, mine.version) <= 0) {
       setShared("pixel-hq.new-version", null);
+      if (forceNotify) notify({
+        title: "Pixel HQ is up to date",
+        body: `You're on the latest version (v${mine.version}).`,
+        level: "info",
+        timeout: 8000,
+      });
       return null;
     }
 
@@ -199,12 +330,12 @@ export async function checkPixelHqUpdate(notifyUser = true) {
     };
     setShared("pixel-hq.new-version", upd);
 
-    if (notifyUser && hasLegacyInstallInProgress(mine)) {
-      await executePixelHqUpdate();
+    if (announce && hasLegacyInstallInProgress(mine)) {
+      await executePixelHqUpdate(cx);
       return upd;
     }
     const dismissed = shared("pixel-hq.dismissed-version");
-    if (notifyUser && (mine.migrationTag || dismissed !== upd.version)) {
+    if (announce && (forceNotify || mine.migrationTag || dismissed !== upd.version)) {
       if (upd.isUrgent) {
         notify({
           title: `⚠️ Urgent Pixel HQ update: ${versionLabel}`,
@@ -224,13 +355,19 @@ export async function checkPixelHqUpdate(notifyUser = true) {
       }
     }
     return upd;
-  } catch {
+  } catch (err) {
+    if (forceNotify) notify({
+      title: "Update check failed",
+      body: String(err?.message ?? err),
+      level: "error",
+      timeout: 8000,
+    });
     return null;
   }
 }
 
-async function prepareUpdate(ref, active) {
-  const tree = await github(`git/trees/${ref}?recursive=1`).catch(() => null);
+async function prepareUpdate(ref, active, cx) {
+  const tree = await github(`git/trees/${ref}?recursive=1`, active, cx).catch(() => null);
   const files = !tree?.truncated && Array.isArray(tree?.tree) ? tree.tree
     .filter((file) => file.type === "blob" && /^(layouts|mods|themes)\//.test(file.path) &&
       file.path !== LEGACY_VERSION_FILE && !file.path.endsWith("README.md") && !file.path.endsWith(".png"))
@@ -238,26 +375,69 @@ async function prepareUpdate(ref, active) {
   const listed = files.includes("mods/company-agents/main.js");
   const paths = listed ? files : PIXEL_HQ_FILES;
   const changed = [];
+  const downloaded = new Set();
+  const contents = new Map();
 
   for (let index = 0; index < paths.length; index += 8) {
     if (!active()) throw new Error("The update expired. Try again.");
     const batch = paths.slice(index, index + 8);
     const results = await Promise.all(batch.map(async (path) => {
-      const res = await fetchReleaseFile(ref, path);
-      if (res.status === 404 && !listed && path !== "mods/company-agents/main.js") return null;
-      if (!res.ok) throw new Error(`HTTP ${res.status} while fetching ${path}`);
-      const content = await res.text();
-      const target = `${appHome()}/${path}`;
+      const file = await fetchReleaseFile(ref, path, active, async (res) => {
+        if (res.status === 404 && !listed && path !== "mods/company-agents/main.js") return null;
+        if (!res.ok) return { status: res.status };
+        return { content: await res.text() };
+      }, cx);
+      if (!file) return null;
+      if (file.status) throw new Error(`HTTP ${file.status} while fetching ${path}`);
+      const content = file.content;
+      downloaded.add(path);
+      if (/\.(?:js|ts|tsx|json)$/.test(path)) contents.set(path, content);
+      const target = pathFromAppHome(path);
       const current = await readTextFile(target).catch(() => null);
       return current === content ? null : { path, target, content, current };
     }));
     changed.push(...results.filter(Boolean));
   }
+  if (downloaded.has(MUSICBOX_ENTRY) && !downloaded.has(MUSICBOX_PLAYER)) {
+    throw new Error("The Pixel HQ release is missing MusicBox’s player.py.");
+  }
+  const required = new Set();
+  const resolveRelative = (from, ref) => {
+    const parts = from.slice(0, from.lastIndexOf("/") + 1).split("/").filter(Boolean);
+    for (const seg of ref.split("/")) {
+      if (seg === "." || seg === "") continue;
+      if (seg === "..") {
+        if (!parts.length) return null;
+        parts.pop();
+      } else parts.push(seg);
+    }
+    return parts.join("/");
+  };
+  for (const [path, content] of contents) {
+    if (path.endsWith(".json")) {
+      for (const m of content.matchAll(/"mod"\s*:\s*"(company-[^"]+)"/g)) required.add(`mods/${m[1]}/main.js`);
+      continue;
+    }
+    for (const m of content.matchAll(/(?:from\s*|import\s*\(\s*|import\s+)["'](\.[^"']+)["']/g)) {
+      const resolved = resolveRelative(path, m[1]);
+      if (resolved) required.add(resolved);
+    }
+    for (const m of content.matchAll(/["']((?:mods\/company-[^"'${}]+|layouts\/[^"'${}]+|themes\/[^"'${}]+))["']/g)) {
+      if (/\.[a-z0-9]+$/.test(m[1])) required.add(m[1]);
+    }
+  }
+  const missing = [...required]
+    .filter((path) => !downloaded.has(path) && !path.endsWith(".png") && !path.endsWith("README.md") && path !== LEGACY_VERSION_FILE)
+    .sort();
+  if (missing.length) {
+    throw new Error(`The Pixel HQ release is incomplete, so the update stopped before writing any file. Missing: ${missing.join(", ")}`);
+  }
 
   const order = ({ path }) => {
-    if (path === "mods/company-agents/main.js") return 3;
-    if (path.startsWith("mods/company-agents/")) return 2;
-    if (path === "layouts/pixel-hq.json") return 1;
+    if (path === "mods/company-agents/main.js") return 4;
+    if (path.startsWith("mods/company-agents/")) return 3;
+    if (path === "layouts/pixel-hq.json") return 2;
+    if (path === MUSICBOX_ENTRY || path === "mods/company-status/main.js") return 1;
     return 0;
   };
   changed.sort((a, b) => order(a) - order(b));
@@ -317,7 +497,7 @@ export async function executePixelHqUpdate(cx, interrupted) {
     const active = () => shared("pixel-hq.updating")?.id === update.id && Date.now() < update.expiresAt;
     const installed = await Promise.race([readInstalledRelease(), deadline]);
     const previousVersion = interrupted?.previousVersion ?? installed.version;
-    const releases = interrupted?.release ? null : await Promise.race([publishedReleases(), deadline]);
+    const releases = interrupted?.release ? null : await Promise.race([publishedReleases(active, cx), deadline]);
     const advertised = shared("pixel-hq.new-version")?.tag;
     const target = interrupted?.release ?? (advertised ? releases.find(({ tag }) => tag === advertised) : releases[0]);
     if (!target || compareVersions(target.version, LAST_LEGACY_VERSION) <= 0) throw new Error("No published Pixel HQ release is available.");
@@ -329,9 +509,9 @@ export async function executePixelHqUpdate(cx, interrupted) {
       ...target,
       releases: notesForUpgrade(releases, previousVersion, target.version),
     };
-    const ref = interrupted?.ref ?? (await Promise.race([github(`commits/refs/tags/${release.tag}`), deadline]))?.sha;
+    const ref = interrupted?.ref ?? (await Promise.race([github(`commits/refs/tags/${release.tag}`, active, cx), deadline]))?.sha;
     if (!/^[0-9a-f]{40}$/.test(ref)) throw new Error(`Could not resolve release tag ${release.tag}.`);
-    const changed = await Promise.race([prepareUpdate(ref, active), deadline]);
+    const changed = await Promise.race([prepareUpdate(ref, active, cx), deadline]);
     const installing = { ...update, ref, release, previousVersion, installing: true };
     if (changed.length && active()) setShared("pixel-hq.updating", installing);
     for (const file of changed) {
