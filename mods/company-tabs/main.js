@@ -1,6 +1,9 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, ScrollHandle } from "gpui-base";
+import { agentOf, duckMood, duckWidth, mood } from "./duck.js";
 import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings, nextCommand, checking } from "herdr";
+
+const FIG = 18;
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -208,6 +211,8 @@ export default class Tabs extends View {
     const item = (c, i) => {
       const lead = panes().find(p => p.tab === c.id && p.program?.agent) ?? panes().find(p => p.tab === c.id);
       const program = lead?.program;
+      // An agent's tab wears its office figure.
+      const species = agentOf(program?.key) ? (shared("pixel-hq.cast")?.by?.[lead.terminal]?.s ?? agentOf(program.key).species) : null;
       const name = label(c, lead);
       const dragged = d?.moved && d.id === c.id;
       return h_flex().id(`tab-${c.id}`).relative().left(dragged ? 0 : shift(c, i) / z).h(32).pl(9).pr(11).pt(4).pb(6).gap(7).items_center().flex_none()
@@ -219,7 +224,8 @@ export default class Tabs extends View {
         .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.drag = { i, id: c.id, ids: shown.map(x => x.id), sx: e.position.x, dx: 0, t: i, slot: 0, moved: false }; if (e.click_count === 2) run("tab.rename", { id: c.id }); })
         .on_mouse_up("left", () => { const g = this.drag ?? this.last; if (g?.id === c.id && !g.moved) run("tab.select", { id: c.id }); })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "company-menu", kind: "popup", frame: "none", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
-        .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(c.active ? t.accent : t.muted) : image(program.icon).size(14)))
+        .when(Boolean(species), el => el.child(div().flex_none().w(duckWidth(FIG)).h(FIG).child(duckMood(mood(lead.status ?? "idle"), FIG, { species, still: true }))))
+        .when(!species && Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(c.active ? t.accent : t.muted) : image(program.icon).size(14)))
         .child(div().max_w(170).truncate().font_family(MONO).font_bold().text_size(11).text_color(c.active ? t.foreground : t.muted).child(c.zoomed ? `${name} Z` : name))
         .when(c.status === "working", el => el.child(spinner(t.working, this.frame)))
         .when(c.status === "blocked", el => el.child(bang(t.blocked)))
