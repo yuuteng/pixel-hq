@@ -3,7 +3,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { spaces, agents, run, theme, props, closeOverlay, nextCommand } from "herdr";
+import { spaces, agents, run, theme, props, closeOverlay, nextCommand, keys } from "herdr";
 
 const MONO = "JetBrains Mono, Menlo, monospace";
 
@@ -79,6 +79,9 @@ export default class CompanySwitcher extends View {
   render(cx) {
     const t = theme();
     const list = this.filteredSpaces();
+    const order = (spaces() ?? []).map((sp) => sp.id);
+    const jumpKeys = new Map();
+    for (const k of keys() ?? []) if (k.section === "global" && !jumpKeys.has(k.action)) jumpKeys.set(k.action, k.keys);
     const agList = agents() ?? [];
     const crewMap = new Map();
     for (const a of agList) {
@@ -261,6 +264,7 @@ export default class CompanySwitcher extends View {
                 list.map((s, i) => {
                   const on = s.active;
                   const isSel = this.selected === i;
+                  const jump = jumpKeys.get(`space.select:${order.indexOf(s.id) + 1}`);
                   const crew = crewMap.get(s.id) ?? [];
                   const working = crew.filter((a) => a.status === "working").length;
                   const blocked = crew.filter((a) => a.status === "blocked").length;
@@ -359,18 +363,20 @@ export default class CompanySwitcher extends View {
                               ),
                           ),
                         )
-                        .child(
-                          div()
-                            .px(5)
-                            .py(1.5)
-                            .bg("#11111b")
-                            .border_1()
-                            .border_color("#45475a")
-                            .text_size(9)
-                            .font_family(MONO)
-                            .font_bold()
-                            .text_color("#a6adc8")
-                            .child(`ALT+${i + 1}`)
+                        .children(
+                          jump ? [
+                            div()
+                              .px(5)
+                              .py(1.5)
+                              .bg("#11111b")
+                              .border_1()
+                              .border_color("#45475a")
+                              .text_size(9)
+                              .font_family(MONO)
+                              .font_bold()
+                              .text_color("#a6adc8")
+                              .child(jump.split("-").join("+").toUpperCase()),
+                          ] : [],
                         ),
                     );
                 }),

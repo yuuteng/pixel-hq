@@ -1,6 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { run, props, closeOverlay, keys, appHome, readTextFile } from "herdr";
+import { bindingsFrom, chordLabels, footerHint } from "./chords.js";
 
 const MONO = "JetBrains Mono, Menlo, monospace";
 
@@ -18,11 +19,11 @@ const HOTKEY_CATEGORIES = [
   {
     category: "Workspace Floors",
     items: [
-      { action: "mod.open:company-switcher", name: "Floor Switcher", desc: "Open floor switcher (hold Ctrl and press ` repeatedly to cycle)" },
+      { action: "mod.open:company-switcher", name: "Floor Switcher", desc: "Open floor switcher (hold the modifier and press again to cycle)" },
       { action: "space.next", name: "Next Floor", desc: "Switch to next workspace floor" },
       { action: "space.prev", name: "Previous Floor", desc: "Switch to previous workspace floor" },
       { action: "space.new", name: "New Floor", desc: "Create a new workspace floor" },
-      { action: "space.select:1", name: "Jump to Floor 1–9", desc: "Jump directly to floor 1–9", customKeys: ["alt-1 … alt-9"] },
+      { range: "space.select", name: "Jump to Floor 1–9", desc: "Jump directly to floor 1–9" },
       { action: "space.rename", name: "Rename Floor", desc: "Rename current workspace floor" },
     ],
   },
@@ -34,7 +35,7 @@ const HOTKEY_CATEGORIES = [
       { action: "pane.close", name: "Close Pane", desc: "Close active workspace pane" },
       { action: "pane.zoom", name: "Toggle Zoom", desc: "Toggle maximize / restore active pane" },
       { action: "layout.switch", name: "Switch Layout", desc: "Switch active display layout" },
-      { action: "pane.go:left", name: "Focus Navigation", desc: "Navigate focus between adjacent panes", customKeys: ["alt-h / j / k / l", "alt-left / right"] },
+      { actions: ["pane.go:left", "pane.go:right", "pane.go:up", "pane.go:down"], name: "Focus Navigation", desc: "Navigate focus between adjacent panes" },
     ],
   },
   {
@@ -44,7 +45,7 @@ const HOTKEY_CATEGORIES = [
       { action: "tab.close", name: "Close Tab", desc: "Close current terminal tab" },
       { action: "tab.next", name: "Next Tab", desc: "Switch to next tab" },
       { action: "tab.prev", name: "Previous Tab", desc: "Switch to previous tab" },
-      { action: "tab.select:1", name: "Jump to Tab 1–9", desc: "Jump directly to tab 1–9", customKeys: ["ctrl-1 … ctrl-9"] },
+      { range: "tab.select", name: "Jump to Tab 1–9", desc: "Jump directly to tab 1–9" },
       { action: "tab.rename", name: "Rename Tab", desc: "Rename current terminal tab" },
       { action: "terminal.copy", name: "Copy Selection", desc: "Copy selection from terminal" },
       { action: "terminal.paste", name: "Paste", desc: "Paste clipboard text into terminal" },
@@ -55,32 +56,14 @@ const HOTKEY_CATEGORIES = [
     category: "System & Palette",
     items: [
       { action: "app.palette", name: "Command Palette", desc: "Open global command palette" },
-      { action: "mod.open:company-music", name: "Pixel MusicBox", desc: "Toggle Pixel MusicBox player", customKeys: ["ctrl-shift-m"] },
+      { action: "mod.open:company-music", name: "Pixel MusicBox", desc: "Toggle Pixel MusicBox player" },
       { action: "app.settings", name: "Settings", desc: "Open application settings" },
       { action: "app.help", name: "Help", desc: "Open help and documentation" },
       { action: "layout.toggle:sidebar", name: "Toggle Sidebar", desc: "Toggle left sidebar" },
-      { action: "app.zoom_in", name: "Zoom In / Out / Reset", desc: "Adjust UI zoom scale", customKeys: ["ctrl-+", "ctrl--", "ctrl-0"] },
+      { actions: ["app.zoom_in", "app.zoom_out", "app.zoom_reset"], name: "Zoom In / Out / Reset", desc: "Adjust UI zoom scale" },
     ],
   },
 ];
-
-function formatChord(chord) {
-  if (!chord) return "";
-  return chord
-    .split("-")
-    .map((p) => {
-      p = p.trim().toLowerCase();
-      if (p === "ctrl") return "Ctrl";
-      if (p === "alt") return "Alt";
-      if (p === "shift") return "Shift";
-      if (p === "pagedown") return "PgDn";
-      if (p === "pageup") return "PgUp";
-      if (p === "escape") return "Esc";
-      if (p === "enter") return "Enter";
-      return p.toUpperCase();
-    })
-    .join(" + ");
-}
 
 export default class CompanyHotkeys extends View {
   init(_props, cx) {
@@ -110,26 +93,7 @@ export default class CompanyHotkeys extends View {
   }
 
   getBindingsMap() {
-    const map = new Map();
-
-    if (this.rawKeys?.global) {
-      for (const [chord, act] of Object.entries(this.rawKeys.global)) {
-        if (!map.has(act)) map.set(act, []);
-        map.get(act).push(chord);
-      }
-    }
-
-    const allKeys = keys() ?? [];
-    for (const k of allKeys) {
-      if (k.section === "global") {
-        if (!map.has(k.action)) map.set(k.action, []);
-        if (!map.get(k.action).includes(k.keys)) {
-          map.get(k.action).push(k.keys);
-        }
-      }
-    }
-
-    return map;
+    return bindingsFrom(this.rawKeys, keys());
   }
 
   render(cx) {
@@ -250,7 +214,7 @@ export default class CompanyHotkeys extends View {
                     .gap(3)
                     .children(
                       cat.items.map((item, itemIdx) => {
-                        const boundChords = item.customKeys ?? bindingsMap.get(item.action) ?? [];
+                        const boundChords = chordLabels(bindingsMap, item);
 
                         return h_flex()
                           .id(`hotkey-row-${catIdx}-${itemIdx}`)
@@ -301,7 +265,7 @@ export default class CompanyHotkeys extends View {
                                         .font_bold()
                                         .font_family(MONO)
                                         .text_color("#89b4fa")
-                                        .child(formatChord(chord)),
+                                        .child(chord),
                                     )
                                   : [
                                       div()
@@ -329,7 +293,7 @@ export default class CompanyHotkeys extends View {
               .font_family(MONO)
               .text_size(9)
               .text_color("#6c7086")
-              .child("HOLD CTRL + TAP P TO CYCLE FLOORS · ALT+[ / ALT+] SWITCH FLOORS")
+              .child(footerHint(bindingsMap))
               .child("ESC CLOSE"),
           ),
       );

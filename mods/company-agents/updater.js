@@ -65,6 +65,7 @@ const PIXEL_HQ_FILES = [
   "mods/company-files/folder.svg",
   "mods/company-files/main.js",
   "mods/company-files/mod.json",
+  "mods/company-hotkeys/chords.js",
   "mods/company-hotkeys/main.js",
   "mods/company-hotkeys/mod.json",
   "mods/company-machine-add/circle-check.svg",
